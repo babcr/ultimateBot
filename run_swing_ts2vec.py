@@ -328,7 +328,8 @@ def main(argv=None):
                   'store_contexts': args.store_contexts,
                   'windowing': 'during_collection' if args.store_contexts else 'deferred_to_train_search',
                   'swing_volume': bool(args.swing_volume),
-                  "symbols": args.symbols, "start": str(args.start_date), "end": str(args.end_date), "database": str(args.database)}
+                  "symbols": args.symbols, "start": str(args.start_date), "end": str(args.end_date),
+                  "history": str(args.history), "database": str(args.database)}
         if args.command == 'collect' and args.run_id is not None:
             result.update(run_id=args.run_id, operation='append_symbols')
         if args.command == "run":

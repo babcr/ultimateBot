@@ -69,6 +69,7 @@ public class DukascopyHistoricalTickExportTest {
         final List<Instrument> instruments = new ArrayList<>();
         final List<Long> starts = new ArrayList<>();
         final Map<Instrument, Long> firstTicks = new HashMap<>();
+        final BlockingQueue<FutureTask<?>> tasks = new LinkedBlockingQueue<>();
         final ByteArrayOutputStream log = new ByteArrayOutputStream();
         Set<Instrument> subscribed;
         int stops;
@@ -105,6 +106,10 @@ public class DukascopyHistoricalTickExportTest {
                             case "getConsole": return console;
                             case "setSubscribedInstruments": subscribed = (Set<Instrument>) args[0]; return null;
                             case "getSubscribedInstruments": return subscribed;
+                            case "executeTask":
+                                FutureTask<?> task = new FutureTask<>((Callable<?>) args[0]);
+                                tasks.add(task);
+                                return task;
                             case "stop": stops++; strategy.onStop(); return null;
                             default: return null;
                         }
@@ -117,18 +122,32 @@ public class DukascopyHistoricalTickExportTest {
         void finish(int job, boolean complete) {
             progress.get(job).loadingFinished(complete, START, STOP, STOP);
         }
+        FutureTask<?> awaitRetry() throws Exception {
+            FutureTask<?> task = tasks.poll(5, TimeUnit.SECONDS);
+            check(task != null, "Le reessai est transmis au thread de la strategie");
+            return task;
+        }
+        void retry() throws Exception {
+            FutureTask<?> task = awaitRetry();
+            task.run();
+            task.get();
+        }
     }
     public static void main(String[] args) throws Exception {
         Path root = Paths.get(args[0]);
         Files.createDirectories(root);
-        check(new DukascopyHistoricalTickExport().instrumentsCsv.equals("USDJPY"),
-                "USDJPY uniquement par defaut");
+        check(new DukascopyHistoricalTickExport().instrumentsCsv.equals("EURUSD,USDJPY,GBPUSD,USDCAD,USDCHF"),
+                "Les cinq paires demandees par defaut");
         DukascopyHistoricalTickExport defaults = new DukascopyHistoricalTickExport();
+        check(defaults.maxInvalidTickRetries == -1 && defaults.invalidTickRetryDelaySeconds == 5,
+                "Reessais illimites toutes les cinq secondes par defaut");
+        List<Instrument> expectedInstruments = Arrays.asList(
+                Instrument.EURUSD, Instrument.USDJPY, Instrument.GBPUSD, Instrument.USDCAD, Instrument.USDCHF);
         check(defaults.startDate.equals("2015-01-01") && defaults.endDate.isEmpty(),
                 "Plage par defaut depuis 2015 jusqu'au dernier jour UTC cloture");
         Method parseInstruments = method(DukascopyHistoricalTickExport.class, "parseInstruments", String.class);
-        check(call(parseInstruments, defaults, defaults.instrumentsCsv).equals(Collections.singleton(Instrument.USDJPY)),
-                "La selection par defaut contient uniquement l'instrument JForex USD/JPY");
+        check(call(parseInstruments, defaults, defaults.instrumentsCsv).equals(new LinkedHashSet<Instrument>(expectedInstruments)),
+                "La selection par defaut contient les cinq instruments JForex demandes");
         Method endExclusive = method(DukascopyHistoricalTickExport.class, "computeEndExclusive", String.class);
         Method parseDate = method(DukascopyHistoricalTickExport.class, "parseUtcDate", String.class);
         check(((Long) call(endExclusive, null, "2019-12-31")) == START,
@@ -186,7 +205,7 @@ public class DukascopyHistoricalTickExportTest {
         check(!Files.exists(root.resolve("unavailable/EURUSD")) && !Files.exists(root.resolve("unavailable/USDCHF")),
                 "Aucun faux fichier vide cree pour une annee indisponible");
 
-        Platform yen = new Platform(root.resolve("yen"), defaults.instrumentsCsv);
+        Platform yen = new Platform(root.resolve("yen"), "USDJPY");
         yen.start();
         yen.quote(0, START + 1, 150., 150.01);
         yen.finish(0, true);
@@ -246,16 +265,16 @@ public class DukascopyHistoricalTickExportTest {
             Files.write(path, corrupted[i].getBytes(StandardCharsets.UTF_8));
             expectIOException(() -> call(VALIDATE, null, path, "EURUSD", START));
         }
-        Platform all = new Platform(root.resolve("all"), "USDCHF,GBPUSD,USDCAD,EURUSD");
+        Platform all = new Platform(root.resolve("all"), defaults.instrumentsCsv);
         all.start();
-        for (int i = 0; i < 4; i++) { all.quote(i, START + 1, 1.1, 1.2); all.finish(i, true); }
-        check(all.stops == 1 && all.ticks.size() == 4, "Export des quatre paires termine");
+        for (int i = 0; i < expectedInstruments.size(); i++) { all.quote(i, START + 1, 1.1, 1.2); all.finish(i, true); }
+        check(all.stops == 1 && all.instruments.equals(expectedInstruments), "Export des cinq paires termine");
         for (Instrument instrument : all.instruments) {
             String symbol = instrument.toString().replace("/", "");
             check(((Long) call(VALIDATE, null, target(root.resolve("all"), symbol), symbol, START)) == 1,
                     "Publication valide de " + symbol);
         }
-        Platform resume = new Platform(root.resolve("all"), "USDCHF,GBPUSD,USDCAD,EURUSD");
+        Platform resume = new Platform(root.resolve("all"), defaults.instrumentsCsv);
         resume.start();
         check(resume.ticks.isEmpty() && resume.stops == 1, "Reprise ignore uniquement les jours valides");
 
@@ -271,9 +290,115 @@ public class DukascopyHistoricalTickExportTest {
                 && !Files.exists(target(root.resolve("stopped"), "EURUSD")), "Callbacks apres arret ignores");
 
         Platform brokenTick = new Platform(root.resolve("broken-tick"), "EURUSD,USDCHF");
+        brokenTick.strategy.maxInvalidTickRetries = 0;
         brokenTick.start(); brokenTick.quote(0, START, 1.2, 1.1); brokenTick.finish(0, true);
         check(brokenTick.stops == 1 && brokenTick.ticks.size() == 1
                 && !Files.exists(target(root.resolve("broken-tick"), "EURUSD")), "Tick invalide arrete immediatement");
+
+        Path retryRoot = root.resolve("retry-success");
+        Path retryTarget = target(retryRoot, "EURUSD");
+        Platform retrySuccess = new Platform(retryRoot, "EURUSD,USDCHF");
+        retrySuccess.strategy.invalidTickRetryDelaySeconds = 0;
+        retrySuccess.start();
+        retrySuccess.quote(0, START + 1, 1.1, 1.2);
+        retrySuccess.ticks.get(0).newTick(Instrument.EURUSD, START + 2, 1.09399, 1.09406, 0, 0);
+        check(retrySuccess.stops == 0 && retrySuccess.progress.get(0).stopJob(),
+                "Un spread inverse annule seulement la tentative en cours");
+        check(!Files.exists(retryTarget) && !Files.exists(Paths.get(retryTarget + ".part")),
+                "Le jour invalide et son temporaire ne sont pas publies");
+        retrySuccess.retry();
+        check(retrySuccess.instruments.equals(Arrays.asList(Instrument.EURUSD, Instrument.EURUSD))
+                && retrySuccess.starts.get(1).equals(retrySuccess.starts.get(0)),
+                "Le meme jour de la meme paire est relu avant la paire suivante");
+        retrySuccess.quote(0, START + 3, 1.1, 1.2);
+        retrySuccess.finish(0, true);
+        check(retrySuccess.ticks.size() == 2 && !Files.exists(retryTarget),
+                "Les anciens callbacks ne publient pas la nouvelle tentative");
+        retrySuccess.quote(1, START + 1, 1.1, 1.2);
+        retrySuccess.ticks.get(1).newTick(Instrument.EURUSD, START + 2, 1.09406, 1.09399, 0, 0);
+        retrySuccess.finish(1, true);
+        check(((Long) call(VALIDATE, null, retryTarget, "EURUSD", START)) == 2,
+                "Le jour reussi contient ses ticks sans doublons et accepte les volumes nuls");
+        check(((Integer) field(retrySuccess.strategy, "completedDays")) == 1
+                && ((Long) field(retrySuccess.strategy, "completedQuotes")) == 2,
+                "Seuls les jours et ticks publies sont comptes");
+        retrySuccess.quote(2, START + 1, 1.1, 1.2);
+        retrySuccess.finish(2, true);
+        check(retrySuccess.stops == 1 && retrySuccess.instruments.get(2) == Instrument.USDCHF
+                && retrySuccess.log.toString("UTF-8").contains("retry_attempts=1"),
+                "Les autres paires continuent apres le succes et le bilan compte les reessais");
+
+        Platform retryLimit = new Platform(root.resolve("retry-limit"), "EURUSD");
+        retryLimit.strategy.maxInvalidTickRetries = 2;
+        retryLimit.strategy.invalidTickRetryDelaySeconds = 0;
+        retryLimit.start();
+        for (int attempt = 0; attempt < 3; attempt++) {
+            retryLimit.quote(attempt, START, 1.2, 1.1);
+            if (attempt < 2) { retryLimit.retry(); }
+        }
+        check(retryLimit.stops == 1 && retryLimit.ticks.size() == 3 && retryLimit.tasks.isEmpty(),
+                "Deux reessais au maximum apres la premiere tentative");
+        check(!Files.exists(target(root.resolve("retry-limit"), "EURUSD"))
+                && field(retryLimit.strategy, "retryTimer") == null,
+                "La limite arrete la strategie sans publier et libere le timer");
+
+        Platform retryUnlimited = new Platform(root.resolve("retry-unlimited"), "EURUSD");
+        retryUnlimited.strategy.invalidTickRetryDelaySeconds = 0;
+        retryUnlimited.start();
+        for (int attempt = 0; attempt < 4; attempt++) {
+            retryUnlimited.quote(attempt, START, 1.2, 1.1);
+            retryUnlimited.retry();
+        }
+        retryUnlimited.quote(4, START, 1.1, 1.2);
+        retryUnlimited.finish(4, true);
+        check(retryUnlimited.stops == 1 && retryUnlimited.ticks.size() == 5,
+                "Le mode illimite continue jusqu'a une lecture valide");
+
+        Platform retryStopped = new Platform(root.resolve("retry-stopped"), "EURUSD");
+        retryStopped.strategy.invalidTickRetryDelaySeconds = 0;
+        retryStopped.start();
+        retryStopped.quote(0, START, 1.2, 1.1);
+        FutureTask<?> queuedRetry = retryStopped.awaitRetry();
+        retryStopped.strategy.onStop();
+        queuedRetry.run();
+        queuedRetry.get();
+        retryStopped.finish(0, true);
+        check(retryStopped.ticks.size() == 1 && field(retryStopped.strategy, "retryTimer") == null,
+                "L'arret manuel neutralise aussi un reessai deja transmis au thread de strategie");
+
+        Path retryDelayedTarget = target(root.resolve("retry-delayed"), "EURUSD");
+        Files.createDirectories(retryDelayedTarget.getParent());
+        byte[] previousRetryDay = fixture().getBytes(StandardCharsets.UTF_8);
+        Files.write(retryDelayedTarget, previousRetryDay);
+        Platform retryDelayed = new Platform(root.resolve("retry-delayed"), "EURUSD");
+        retryDelayed.strategy.overwriteExistingDays = true;
+        retryDelayed.strategy.invalidTickRetryDelaySeconds = 3600;
+        retryDelayed.start();
+        retryDelayed.quote(0, START, 1.2, 1.1);
+        check(retryDelayed.tasks.isEmpty() && retryDelayed.ticks.size() == 1,
+                "Le delai ne bloque pas le callback et ne relance pas immediatement");
+        check(Arrays.equals(previousRetryDay, Files.readAllBytes(retryDelayedTarget))
+                && !Files.exists(Paths.get(retryDelayedTarget + ".part")),
+                "Un reessai preserve le jour deja publie et retire seulement son temporaire");
+        retryDelayed.strategy.onStop();
+        check(field(retryDelayed.strategy, "retryTimer") == null,
+                "L'arret annule le timer pendant l'attente");
+
+        for (boolean invalidLimit : new boolean[]{true, false}) {
+            Platform invalidRetryConfig = new Platform(root.resolve("invalid-retry-config-" + invalidLimit), "EURUSD");
+            if (invalidLimit) { invalidRetryConfig.strategy.maxInvalidTickRetries = -2; }
+            else { invalidRetryConfig.strategy.invalidTickRetryDelaySeconds = -1; }
+            try { invalidRetryConfig.start(); throw new AssertionError("Configuration de reessai invalide acceptee"); }
+            catch (JFException expected) { checks++; }
+            check(invalidRetryConfig.ticks.isEmpty(), "La configuration invalide est refusee avant toute lecture");
+        }
+
+        Platform diskFailure = new Platform(root.resolve("disk-failure"), "EURUSD");
+        diskFailure.start();
+        ((java.io.Writer) field(field(diskFailure.strategy, "activeWriter"), "writer")).close();
+        diskFailure.quote(0, START, 1.1, 1.2);
+        check(diskFailure.stops == 1 && diskFailure.tasks.isEmpty(),
+                "Une erreur d'ecriture reste fatale meme avec les reessais illimites");
 
         Path repairRoot = root.resolve("repair");
         Path repairTarget = target(repairRoot, "EURUSD");

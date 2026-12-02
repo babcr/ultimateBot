@@ -32,3 +32,4 @@ class Signal:
     entry_context: dict[str, Any] | None = None
     minimum_entry_price: float | None = None
     maximum_entry_price: float | None = None
+    limit_price: float | None = None

@@ -13,7 +13,7 @@ une référence et la position termine sur son stop. L'ancien optimiseur
 Depuis `C:\git`, avec l'environnement Python du dépôt :
 
 ```powershell
-.\.venv\Scripts\python.exe -m ultimateBot.run_backtest --strategy swing-regression --symbols EURUSD --history D:\jforex_history --start-date 2020-01-02 --end-date 2020-01-02 --contextual-bandit --bandit-memory C:\git\ultimateBot\artifacts\bandit_memory\learning.sqlite3
+.\.venv\Scripts\python.exe -m ultimateBot.run_backtest --strategy swing-regression --symbols EURUSD --history C:\jforex_history --start-date 2020-01-02 --end-date 2020-01-02 --contextual-bandit --bandit-memory C:\git\ultimateBot\artifacts\bandit_memory\learning.sqlite3
 ```
 
 Le même lancement recharge et enrichit le modèle existant. Les dates, le chemin
@@ -213,7 +213,7 @@ réel n'est nécessaire à la validation locale de ces contrats.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s ultimateBot/tests -q
-.\.venv\Scripts\python.exe -m ultimateBot.backtester.optimization.validate_contextual_bandit --history D:\jforex_history --symbol EURUSD --date 2020-01-02 --sample-minutes 120
+.\.venv\Scripts\python.exe -m ultimateBot.backtester.optimization.validate_contextual_bandit --history C:\jforex_history --symbol EURUSD --date 2020-01-02 --sample-minutes 120
 ```
 
 Le validateur lance quatre processus séparés : bandit désactivé, apprentissage

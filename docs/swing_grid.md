@@ -135,6 +135,13 @@ peuvent être nouvelles : aucun contexte en blob ne doit être créé au préala
 `search --dry-run` affiche les dimensions sans entraîner ni modifier la base.
 `--duration-range` fonctionne aussi pour les grilles.
 
+Les périodes d'entraînement et de validation doivent être valides et ne pas
+se chevaucher. La validation peut précéder l'entraînement : par exemple,
+`--train-start 2020-01-01 --train-end 2023-12-31 --validation-start 2018-01-01
+--validation-end 2019-12-31`. Chaque période conserve son rôle et ses résultats
+doivent être connus avant sa propre fin. Le modèle figé est disponible après
+la fin de la plus récente des deux périodes.
+
 ### Comparer les profondeurs des arbres
 
 `search --max-depths 3 5 7 9` compare chaque combinaison **fenêtre × profondeur**.

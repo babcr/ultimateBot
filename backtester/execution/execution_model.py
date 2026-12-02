@@ -4,14 +4,20 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional
 from ultimateBot.backtester.execution.fill import Fill
+from ultimateBot.backtester.execution.entry_constraints import entry_stop_rejection
 
 @dataclass(frozen=True)
 class ExecutionResult:
    order: OrderRequest
    fill: Fill
 
+@dataclass(frozen=True)
+class ExecutionRejection:
+   order: OrderRequest
+   reason: str
+
 class ExecutionModel:
-   def try_execute(self, order: OrderRequest, tick: Tick) -> Optional[ExecutionResult]:
+   def try_execute(self, order: OrderRequest, tick: Tick) -> ExecutionResult | ExecutionRejection | None:
 
       # Reject ticks that are older than the order creation time
       if tick.timestamp <= order.created_at:
@@ -24,15 +30,20 @@ class ExecutionModel:
          return None
 
       if order.order_type == OrderType.LIMIT:
-         return self._execute_limit(order, tick)
-
-      if order.order_type == OrderType.STOP:
-         return self._execute_stop(order, tick)
-
-      if order.order_type == OrderType.MARKET:
-         return self._execute_market(order, tick)
-
-      return None
+         result = self._execute_limit(order, tick)
+      elif order.order_type == OrderType.STOP:
+         result = self._execute_stop(order, tick)
+      elif order.order_type == OrderType.MARKET:
+         result = self._execute_market(order, tick)
+      else:
+         return None
+      if result is None:
+         return None
+      # Untriggered pending orders stay pending. A triggered order whose stop
+      # is already reached is rejected permanently, before any position exists.
+      reason = entry_stop_rejection(is_buy=order.side == OrderSide.BUY,
+                                    stop_loss=order.stop_loss, bid=tick.bid, ask=tick.ask)
+      return ExecutionRejection(order, reason) if reason else result
 
 
    def _execute_limit(self, order: OrderRequest, tick: Tick) -> Optional[ExecutionResult]:

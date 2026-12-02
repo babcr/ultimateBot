@@ -221,7 +221,7 @@
   "main_closed_trades": 2,
   "main_drawdown": 4.851072978040676,
   "main_pnl_net": -0.9386303909704878,
-  "memory": "C:\\git\\ultimateBot\\artifacts\\contextual_bandit_validation\\learning-eec0be84730648dd8d0ecaefa8141012.sqlite3",
+  "memory": "D:\\git\\ultimateBot\\artifacts\\contextual_bandit_validation\\learning-eec0be84730648dd8d0ecaefa8141012.sqlite3",
   "models": {
     "EURUSD": {
       "bounds": {
@@ -491,10 +491,10 @@
   ],
   "policy_changes": 5,
   "provenance": {
-    "data_source": "C:\\jforex_history",
+    "data_source": "D:\\jforex_history",
     "end_date": "2020-01-02T02:00:00.938000+00:00",
     "environment": "backtest",
-    "history": "C:\\jforex_history",
+    "history": "D:\\jforex_history",
     "source": "backtest_executed",
     "start_date": "2020-01-02T00:00:01.022000+00:00",
     "trace_digest": "02a96a10efcb8e94a705bd1a4a9879dccea9d41e6a45a7fc03720e400d3d4e6a",
@@ -1001,7 +1001,7 @@
       ".1",
       "--contextual-bandit",
       "--bandit-memory",
-      "C:\\git\\ultimateBot\\artifacts\\contextual_bandit_validation\\learning-eec0be84730648dd8d0ecaefa8141012.sqlite3",
+      "D:\\git\\ultimateBot\\artifacts\\contextual_bandit_validation\\learning-eec0be84730648dd8d0ecaefa8141012.sqlite3",
       "--bandit-context-bars",
       "10",
       "--bandit-warmup",

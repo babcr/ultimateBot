@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 from ultimateBot.backtester.research.swing_grid import GRID_SCHEMA, GridData, SwingGridResolver, grid_vector, grid_width, prepare
-from ultimateBot.backtester.research.swing_resolver import TrainingSelection, frozen_test, predict, train
+from ultimateBot.backtester.research.swing_resolver import ResearchProtocol, TrainingSelection, frozen_test, predict, purged_split, train
 from ultimateBot.backtester.research.swing_series import SwingPoint, SwingWindow, VOLUME_FEATURE_SCHEMA
 from ultimateBot.backtester.research.swing_window_search import search, search_plan
 from ultimateBot.run_swing_ts2vec import parse_args, training_selection
@@ -36,6 +36,67 @@ def selection():
 
 
 class SwingGridTests(unittest.TestCase):
+    def test_protocol_accepts_either_period_order_but_rejects_invalid_or_overlapping_dates(self):
+        protocol = ResearchProtocol('2020-01-01', '2023-12-31', '2018-01-01', '2019-12-31')
+        self.assertEqual(protocol.observation_bounds,
+                         (START.replace(year=2018), START))
+        for dates in (
+            ('2024-01-02', '2024-01-01', '2024-01-03', '2024-01-04'),
+            ('2024-01-03', '2024-01-04', '2024-01-02', '2024-01-01'),
+            ('2024-01-01', '2024-01-03', '2024-01-03', '2024-01-05'),
+            ('2024-01-03', '2024-01-05', '2024-01-01', '2024-01-03'),
+            ('2024-01-02', '2024-01-03', '2024-01-01', '2024-01-04'),
+        ):
+            with self.subTest(dates=dates), self.assertRaises(ValueError):
+                ResearchProtocol(*dates)
+        self.assertEqual(ResearchProtocol('2024-01-02', '2024-01-02',
+                                         '2024-01-01', '2024-01-01').observation_bounds,
+                         (START, START+timedelta(days=2)))
+
+    def test_earlier_validation_keeps_roles_and_purges_each_period_outcomes(self):
+        protocol = ResearchProtocol('2024-01-03', '2024-01-04', '2024-01-01', '2024-01-02')
+        def row(day, close):
+            return dict(confirmed_at=(START+timedelta(days=day, hours=12)).isoformat(),
+                        closed_at=(START+timedelta(days=close, hours=15)).isoformat())
+        rows = [row(0, 0), row(1, 2), row(2, 2), row(3, 4), row(4, 4)]
+        partitions, _ = purged_split(rows, protocol, replace(CONFIG, min_train_samples=1, min_validation_samples=1))
+        self.assertEqual(partitions, dict(train=rows[2:3], validation=rows[:1]))
+
+    def test_search_with_earlier_validation_trains_resumes_and_exports_latest_availability(self):
+        protocol = ResearchProtocol(PROTOCOL.validation_start, PROTOCOL.validation_end,
+                                    PROTOCOL.train_start, PROTOCOL.train_end)
+        for policy in ('common', 'per-window'):
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+                root = Path(tmp)
+                path = root/'data.sqlite3'
+                setup_database(path)
+                options = dict(run_id='raw', output_dir=root/'search', config=CONFIG, encoder_config=ENCODER,
+                               protocol=protocol, selection=selection(), repeats=1, max_depths=[3, 2],
+                               representation='swing-grid', cohort_policy=policy)
+                result = search(path, **options)
+                self.assertEqual(len(result['trials']), 2)
+                self.assertEqual({row['max_depth'] for row in result['leaderboard']}, {2, 3})
+                resolver = SwingGridResolver(result['directory'], threads=1)
+                self.assertEqual(resolver.metadata['available_after'], '2024-01-10T00:00:00+00:00')
+                self.assertEqual(resolver.metadata['protocol']['validation_end'], '2024-01-05')
+                with self.assertRaisesRegex(ValueError, 'postdates'):
+                    resolver.predict((), as_of=START+timedelta(days=6), symbol='EURUSD')
+                manifests = list((Path(result['directory'])/'trials/_swing_grid_cache').glob('*/manifest.json'))
+                self.assertTrue(manifests)
+                for manifest in manifests:
+                    data = GridData(manifest.parent)
+                    try:
+                        self.assertEqual(data.rows[0]['phase'], 'validation')
+                        self.assertEqual(data.rows[-1]['phase'], 'train')
+                        for row in data.rows:
+                            phase = 'validation' if row['confirmed_at'] < '2024-01-06' else 'train'
+                            self.assertEqual(row['phase'], phase)
+                    finally:
+                        data.close()
+                with patch('ultimateBot.backtester.research.swing_window_search.train', side_effect=AssertionError('reuse')):
+                    resumed = search(path, resume=result['directory'], **options)
+                self.assertEqual(resumed['selected_directory'], result['selected_directory'])
+
     def test_trailing_search_exports_target_scores_and_refuses_legacy_pnl_resume(self):
         from ultimateBot.backtester.research.swing_resolver import validation_score
         for target,policy in (('trailing-step-1','common'),('trailing-step-square','per-window')):

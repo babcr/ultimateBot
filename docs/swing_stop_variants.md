@@ -22,12 +22,12 @@ de contexte générique. Les durées sont choisies ensuite dans `train` ou `sear
 
 ## Paramètres
 
-| Option | Valeur par défaut en CLI | Rôle |
-| --- | ---: | --- |
-| `--stop-buffer-pips` | 0 | Marge de base au-delà du swing structurel |
-| `--stop-variants` | 1 | Nombre total de trades par swing, stop de base compris |
-| `--stop-step-pips` | 5 | Marge supplémentaire par variante successive |
-| `--max-holding` | `2w` | Durée maximale d'une position depuis son ouverture effective |
+| Option                 | Valeur par défaut en CLI | Rôle                                                         |
+| ---------------------- | ------------------------: | ------------------------------------------------------------- |
+| `--stop-buffer-pips` |                         0 | Marge de base au-delà du swing structurel                    |
+| `--stop-variants`    |                         1 | Nombre total de trades par swing, stop de base compris        |
+| `--stop-step-pips`   |                         5 | Marge supplémentaire par variante successive                 |
+| `--max-holding`      |                    `2w` | Durée maximale d'une position depuis son ouverture effective |
 
 Avec la commande ci-dessus, les quatre marges sont **2, 7, 12 et 17 pips**.
 Pour un achat, le stop est sous le swing low ask ; pour une vente, il est au-dessus
@@ -39,6 +39,12 @@ swing structurel, puis cette marge. La quantité maintient le même risque cash
 virtuel par variante. Le niveau d'activation du trailing et ses pas restent
 calculés en multiples de **son propre risque initial** : élargir le stop éloigne
 donc aussi le trailing. Aucun résultat n'est copié depuis la variante de base.
+
+Chaque variante doit également avoir un stop valide à l'entrée : `stop < bid`
+pour BUY, `stop > ask` pour SELL. Une variante dont le stop est déjà atteint
+reçoit le statut `stop_already_crossed`, sans ouverture ni PnL-R. Le risque
+numériquement nul est également rejeté. Les autres variantes restent
+indépendantes ; aucun résultat ni rejet ne leur est recopié.
 
 Les paramètres doivent être strictement positifs, sauf la marge de base qui
 peut être nulle. `--max-holding` accepte par exemple `10d`, `2w` ou `3w`.

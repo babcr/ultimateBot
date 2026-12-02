@@ -24,14 +24,17 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.Timer;
+import java.util.TimerTask;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 
 /**
  * Export historique authentifie depuis JForex vers des TSV journaliers sur disque.
  *
  * Chaque fichier journalier contient des trames START/QUOTE/STOP compatibles avec
  * le contrat tabulaire du bridge live, afin qu'un importeur Python puisse ensuite
- * reconstituer la base parquet mensuelle sous D:\ticks sans repasser par le flux
+ * reconstituer la base parquet mensuelle sous C:\ticks sans repasser par le flux
  * historique public Dukascopy.
  */
 @RequiresFullAccess
@@ -40,7 +43,7 @@ public class DukascopyHistoricalTickExport implements IStrategy {
     private static final long DAY_MS = Period.DAILY.getInterval();
 
     @Configurable("Instruments CSV")
-    public String instrumentsCsv = "USDJPY";
+    public String instrumentsCsv = "EURUSD,USDJPY,GBPUSD,USDCAD,USDCHF";
 
     @Configurable("Dossier de sortie")
     public String outputDirectory = "C:\\jforex_history";
@@ -56,6 +59,12 @@ public class DukascopyHistoricalTickExport implements IStrategy {
 
     @Configurable("Stopper la strategie a la fin")
     public boolean stopWhenDone = true;
+
+    @Configurable("Reessais sur tick invalide (-1 = illimite, 0 = aucun)")
+    public int maxInvalidTickRetries = -1;
+
+    @Configurable("Delai entre reessais en secondes")
+    public int invalidTickRetryDelaySeconds = 5;
 
     private final Deque<ExportJob> pendingJobs = new ArrayDeque<ExportJob>();
     private final Map<Instrument, Integer> exportedDaysByInstrument = new LinkedHashMap<Instrument, Integer>();
@@ -79,6 +88,9 @@ public class DukascopyHistoricalTickExport implements IStrategy {
     private String asyncFailureMessage = null;
     private Exception asyncFailure = null;
     private DayWriter activeWriter = null;
+    private Timer retryTimer = null;
+    private boolean retryPending = false;
+    private long retryAttempts = 0;
 
     @Override
     public synchronized void onStart(IContext context) throws JFException {
@@ -87,6 +99,9 @@ public class DukascopyHistoricalTickExport implements IStrategy {
         this.console = context.getConsole();
 
         try {
+            if (maxInvalidTickRetries < -1 || invalidTickRetryDelaySeconds < 0) {
+                throw new IllegalArgumentException("Reessais attendus >= -1 et delai attendu >= 0");
+            }
             baseOutputDirectory = Paths.get(outputDirectory);
             Files.createDirectories(baseOutputDirectory);
             lockChannel = FileChannel.open(baseOutputDirectory.resolve(".history-export.lock"),
@@ -128,6 +143,7 @@ public class DukascopyHistoricalTickExport implements IStrategy {
             startNextJob();
         } catch (Exception error) {
             stopping = true;
+            cancelRetries();
             if (activeWriter != null) {
                 activeWriter.abortQuietly();
                 activeWriter = null;
@@ -138,10 +154,11 @@ public class DukascopyHistoricalTickExport implements IStrategy {
     }
 
     private synchronized void startNextJob() {
-        if (stopping) {
+        if (stopping || retryPending) {
             return;
         }
         if (pendingJobs.isEmpty()) {
+            cancelRetries();
             print("[history-export] Export termine.");
             printSummary();
             if (stopWhenDone) {
@@ -187,10 +204,13 @@ public class DukascopyHistoricalTickExport implements IStrategy {
                                     }
                                     writer.writeQuote(time, bid, ask, bidVol, askVol);
                                 } catch (IOException error) {
-                                    recordAsyncFailure(
-                                            "Tick invalide ou ecriture impossible pour " + job.instrument
-                                                    + " " + formatUtcDay(job.startInclusiveMs) + " time=" + time,
-                                            error);
+                                    String message = "Tick invalide ou ecriture impossible pour " + job.instrument
+                                            + " " + formatUtcDay(job.startInclusiveMs) + " time=" + time;
+                                    if (error instanceof InvalidTickException
+                                            && retryInvalidTick(job, writer, message, error)) {
+                                        return;
+                                    }
+                                    recordAsyncFailure(message, error);
                                     abortStrategy(asyncFailureMessage, error);
                                 }
                             }
@@ -215,15 +235,81 @@ public class DukascopyHistoricalTickExport implements IStrategy {
 
                         @Override
                         public boolean stopJob() {
-                            return stopping;
+                            synchronized (DukascopyHistoricalTickExport.this) {
+                                return stopping || activeWriter != writer;
+                            }
                         }
                     });
         } catch (JFException error) {
+            if (stopping || activeWriter != writer) {
+                return;
+            }
             writer.abortQuietly();
             activeWriter = null;
             abortStrategy(
                     "Lecture historique impossible pour " + job.instrument + " " + formatUtcDay(job.startInclusiveMs),
                     error);
+        }
+    }
+
+    private boolean retryInvalidTick(final ExportJob job, DayWriter writer, String message, IOException error) {
+        if (maxInvalidTickRetries >= 0 && job.retries >= maxInvalidTickRetries) {
+            err("[history-export] limite de reessais atteinte pour " + job.instrument
+                    + " " + formatUtcDay(job.startInclusiveMs) + " retries=" + job.retries);
+            return false;
+        }
+        writer.abortQuietly();
+        activeWriter = null;
+        job.retries++;
+        retryAttempts++;
+        pendingJobs.addFirst(job);
+        retryPending = true;
+        err(String.format(Locale.US,
+                "[history-export] retry instrument=%s day=%s retry=%d max_retries=%s delay_seconds=%d reason=%s : %s",
+                job.instrument, formatUtcDay(job.startInclusiveMs), job.retries,
+                maxInvalidTickRetries < 0 ? "unlimited" : Integer.toString(maxInvalidTickRetries),
+                invalidTickRetryDelaySeconds, message, error.getMessage()));
+        try {
+            if (retryTimer == null) {
+                retryTimer = new Timer("jforex-history-retry", true);
+            }
+            retryTimer.schedule(new TimerTask() {
+                @Override
+                public void run() {
+                    try {
+                        context.executeTask(new Callable<Void>() {
+                            @Override
+                            public Void call() {
+                                synchronized (DukascopyHistoricalTickExport.this) {
+                                    if (!stopping && retryPending) {
+                                        retryPending = false;
+                                        startNextJob();
+                                    }
+                                }
+                                return null;
+                            }
+                        });
+                    } catch (RuntimeException schedulingError) {
+                        synchronized (DukascopyHistoricalTickExport.this) {
+                            if (!stopping && retryPending) {
+                                abortStrategy("Impossible de lancer le reessai pour " + job.instrument,
+                                        schedulingError);
+                            }
+                        }
+                    }
+                }
+            }, invalidTickRetryDelaySeconds * 1000L);
+        } catch (RuntimeException schedulingError) {
+            abortStrategy("Impossible de programmer le reessai pour " + job.instrument, schedulingError);
+        }
+        return true;
+    }
+
+    private void cancelRetries() {
+        retryPending = false;
+        if (retryTimer != null) {
+            retryTimer.cancel();
+            retryTimer = null;
         }
     }
 
@@ -366,6 +452,7 @@ public class DukascopyHistoricalTickExport implements IStrategy {
             return;
         }
         stopping = true;
+        cancelRetries();
         if (activeWriter != null) {
             activeWriter.abortQuietly();
             activeWriter = null;
@@ -382,13 +469,14 @@ public class DukascopyHistoricalTickExport implements IStrategy {
     private void printSummary() {
         print(String.format(
                 Locale.US,
-                "[history-export] summary queued_days=%d skipped_days=%d unavailable_years=%d unavailable_days=%d completed_days=%d completed_quotes=%d",
+                "[history-export] summary queued_days=%d skipped_days=%d unavailable_years=%d unavailable_days=%d completed_days=%d completed_quotes=%d retry_attempts=%d",
                 queuedDays,
                 skippedDays,
                 unavailableYears,
                 unavailableDays,
                 completedDays,
-                completedQuotes));
+                completedQuotes,
+                retryAttempts));
         for (Instrument instrument : exportedDaysByInstrument.keySet()) {
             print(String.format(
                     Locale.US,
@@ -529,15 +617,15 @@ public class DukascopyHistoricalTickExport implements IStrategy {
                                       double bidSize, double askSize, long dayStartMs,
                                       long previousTimestampMs) throws IOException {
         if (timestampMs < dayStartMs || timestampMs >= dayStartMs + DAY_MS) {
-            throw new IOException("Tick hors du jour UTC: " + timestampMs);
+            throw new InvalidTickException("Tick hors du jour UTC: " + timestampMs);
         }
         if (timestampMs < previousTimestampMs) {
-            throw new IOException("Timestamps decroissants: " + previousTimestampMs + " -> " + timestampMs);
+            throw new InvalidTickException("Timestamps decroissants: " + previousTimestampMs + " -> " + timestampMs);
         }
         if (!Double.isFinite(bid) || !Double.isFinite(ask)
                 || !Double.isFinite(bidSize) || !Double.isFinite(askSize)
                 || bid <= 0 || ask < bid || bidSize < 0 || askSize < 0) {
-            throw new IOException("Bid/ask/volumes invalides: " + bid + "/" + ask
+            throw new InvalidTickException("Bid/ask/volumes invalides: " + bid + "/" + ask
                     + " volumes=" + bidSize + "/" + askSize);
         }
     }
@@ -635,6 +723,7 @@ public class DukascopyHistoricalTickExport implements IStrategy {
     @Override
     public synchronized void onStop() throws JFException {
         stopping = true;
+        cancelRetries();
         if (activeWriter != null) {
             activeWriter.abortQuietly();
             activeWriter = null;
@@ -665,11 +754,18 @@ public class DukascopyHistoricalTickExport implements IStrategy {
         }
     }
 
+    private static final class InvalidTickException extends IOException {
+        private InvalidTickException(String message) {
+            super(message);
+        }
+    }
+
     private static final class ExportJob {
         private final Instrument instrument;
         private final long startInclusiveMs;
         private final long endExclusiveMs;
         private final Path targetPath;
+        private long retries = 0;
 
         private ExportJob(Instrument instrument, long startInclusiveMs, long endExclusiveMs, Path targetPath) {
             this.instrument = instrument;

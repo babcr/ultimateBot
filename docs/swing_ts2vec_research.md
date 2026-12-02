@@ -48,7 +48,7 @@ demande, uniquement sur les symboles et dates nécessaires, puis les réutilise.
 - Le stop initial est le prix du swing, élargi par `--stop-buffer-pips`. Achat : `low ask − marge`. Vente : `high bid + marge`. Le défaut est zéro. Le risque initial et tous les paliers du trailing sont calculés avec ce stop élargi.
 - Le trailing s'active à 1 R par défaut, passe au prix d'entrée, puis avance par paliers de 1 R. Il réutilise le `TrailingStopManager` et le moniteur de stops du bot, sans TP fixe.
 
-**Aucun `RiskManager` n'intervient dans la collecte.** Il n'y a ni plafond de positions, ni contrôle de capital ou de marge, ni filtre de spread, de distance de stop, de volatilité ou de RR. Chaque opportunité est simulée indépendamment et peut se chevaucher avec toutes les autres. Un stop déjà franchi au fill ne provoque pas un rejet : le trade est exécuté et sa perte immédiate est enregistrée au prix de sortie exécutable.
+**Aucun `RiskManager` n'intervient dans la collecte.** Il n'y a ni plafond de positions, ni contrôle de capital ou de marge, ni filtre de volatilité ou de RR. Chaque opportunité est simulée indépendamment et peut se chevaucher avec toutes les autres. L'entrée exige toutefois un stop valide sur la cotation exécutable : `stop < bid` pour BUY, `stop > ask` pour SELL. Un stop déjà atteint ou un risque numériquement nul entraîne un rejet définitif sans position ni label PnL-R. Il n'y a pas de seuil arbitraire de distance en pips ni de plafond de PnL-R ; un gap ultérieur reste exécuté au prix observé. Cette condition est partagée avec le moteur de portefeuille, avant son `RiskManager` pour un signal au marché et au remplissage pour tous les ordres.
 
 La valeur `--risk-cash 100` sert seulement à fixer une unité virtuelle comparable pour les résultats : quantité = 100 / distance initiale du stop. Aucun solde n'est débité pour autoriser un autre trade. Le PnL et le PnL en R sont enregistrés. Les sommes de R de ces opportunités ne sont pas un rendement de portefeuille. Si la distance est exactement nulle, le trade et son PnL restent enregistrés, mais son R reste NULL car cette division n'est pas définie.
 
@@ -217,11 +217,30 @@ le début. Seuls les runs terminés sont utilisés par l'apprentissage et le tes
 
 ## Commandes
 
-Depuis `C:\Users\Babs\workspace\TradingBot\ultimateBot` :
+Depuis la racine du dépôt (par exemple `C:\git\ultimateBot`), installer les
+dépendances de collecte dans le Python utilisé par la commande `py` :
 
 ```powershell
-py -m pip install -r requirements-validator.txt
+py -m pip install -r requirements-swing-collect.txt
 ```
+
+La collecte nécessite NumPy et pandas, sans PyTorch ni XGBoost. Les paquets
+installés avec `py -3.12 -m pip` ne sont pas disponibles automatiquement si
+`py` utilise Python 3.14. Avant l'apprentissage, installer aussi
+`py -m pip install -r requirements-validator.txt`.
+
+Sur une nouvelle machine, vérifier que `C:\jforex_history` contient les exports
+des symboles et de la période demandés. Un `collect --dry-run` vérifie les
+arguments sans lire ces fichiers. Un essai sur quelques jours avec
+`--database` pointant vers une base séparée permet de vérifier la lecture des
+ticks et l'exécution avant une collecte complète.
+
+La base et les modèles sont écrits sur `C:\TradingBotData\swing_ts2vec` ; les
+historiques de `C:\jforex_history` sont lus sans modification par le collecteur.
+Le volume des sources et celui de la base doivent être accessibles. Si Windows
+signale une corruption du système de fichiers, préserver les dossiers concernés
+et récupérer les sources manquantes avant la collecte ; `--dry-run` ne détecte
+pas ces erreurs de disque. `--database` permet de choisir un autre volume sain.
 
 Produire les données 2020–2025, avec une marge d'exemple de 2 pips et les deux modes de contexte :
 
@@ -750,7 +769,7 @@ Le mode `swing-ts2vec` est branché au moteur de **backtest** du robot. Il n'ajo
 
 ## Vérification
 
-Les tests dédiés couvrent les sources bid/ask, le remplacement par le dernier swing, les deux fenêtres, les dates de disponibilité, les stops élargis, les pertes immédiates sans veto, les positions simultanées, l'expiration d'ordre seulement, TS2Vec réel, les deux cibles XGBoost et le test séparé sans appel à `fit`.
+Les tests dédiés couvrent les sources bid/ask, le remplacement par le dernier swing, les deux fenêtres, les dates de disponibilité, les stops élargis, le rejet des stops déjà atteints à l'entrée, les positions simultanées, l'expiration d'ordre seulement, TS2Vec réel, les deux cibles XGBoost et le test séparé sans appel à `fit`.
 
 Un essai technique sur EURUSD janvier–février 2024 utilise des bornes calendaires raccourcies pour vérifier toute la chaîne : apprentissage en janvier, validation du 1er au 15 février, puis test séparé du 16 au 29 février. Il ne constitue pas l'expérience financière 2020–2026. Ses fichiers sont dans `artifacts/swing_ts2vec_validation/`.
 
@@ -760,6 +779,6 @@ La référence sur tous les ticks et la simulation accélérée produisent exact
 
 Les 29 tests propres à cet outil et les tests ciblés des stratégies et de l'exécution donnent **234 tests réussis**. Ils vérifient aussi les sélecteurs d'entraînement, le regroupement des paires à fenêtre fixe, l'indépendance vis-à-vis des fenêtres non sélectionnées et le maintien du périmètre au test. L'un d'eux vérifie explicitement les dates par défaut : apprentissage sur les quatre années 2020–2023, validation sur 2024–2025, et aucune lecture de caractéristiques 2026 volontairement rendues inutilisables dans le jeu de test. Une vérification élargie des anciens modules d'embeddings retrouve par ailleurs un échec préexistant du lanceur de sweep : un test attend `adaptive_lookback_max=50` alors que sa configuration actuelle vaut 20. Ces fichiers n'ont pas été modifiés par cet outil.
 
-Les anciennes expériences de mise au point dans `swing_ts2vec_smoke` et `swing_ts2vec_protocol_smoke` ne correspondent pas toutes au protocole final. La version de la politique d'exécution est enregistrée ; les premières collectes qui rejetaient les stops déjà franchis ne sont pas admises pour un nouvel apprentissage avec le collecteur sans veto.
+Les anciennes expériences de mise au point dans `swing_ts2vec_smoke` et `swing_ts2vec_protocol_smoke` ne correspondent pas toutes au protocole actuel. Les nouvelles collectes enregistrent `entry_stop_policy=strict_executable_quote_stop_v1`. Une collecte sans cette politique ne peut pas être prolongée avec le nouveau collecteur : les deux politiques produisent des labels différents. Les anciennes lignes et expériences restent inchangées.
 
 L'intégration au robot ajoute huit tests couvrant le chargement des paramètres, la concordance des contextes avec le collecteur, l'observation continue pendant les positions, le refus des signaux hors période, les décisions du modèle, le premier tick exécutable, les achats à l'ask et ventes au bid, le sizing, le stop structurel, le trailing, les fills différés, les stops déjà franchis au fill et les limites de risque. Avec les autres vérifications ciblées, **242 tests réussissent**. Un essai technique sur les ticks EURUSD du 14 au 18 février 2024 charge un modèle appris en janvier et validé jusqu'au 15 février : 10 décisions après validation, 2 acceptées, 1 position clôturée par trailing et 1 encore ouverte. Les 10 prédictions correspondent exactement à celles calculées depuis les contextes collectés ; les empreintes des poids correspondent toujours à celles enregistrées après apprentissage. Ce contrôle d'intégration n'est pas le test financier du modèle utilisateur. Son log et sa preuve sont `artifacts/swing_ts2vec_robot_validation.log` et `artifacts/swing_ts2vec_robot_validation.json`.

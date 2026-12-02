@@ -119,6 +119,21 @@ class SwingCollectionAppendTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM swing_run_extensions').fetchone()[0], 0)
             db.close()
 
+    def test_cannot_append_new_entry_policy_to_legacy_unchecked_labels(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            run_id = initial(root)['run_id']
+            db = connect(root/'data.sqlite3')
+            parameters = json.loads(db.execute('SELECT parameters_json FROM swing_runs WHERE run_id=?', (run_id,)).fetchone()[0])
+            parameters.pop('entry_stop_policy')
+            with db:
+                db.execute('UPDATE swing_runs SET parameters_json=? WHERE run_id=?', (json.dumps(parameters), run_id))
+            before = snapshot(db, run_id)
+            with self.assertRaisesRegex(ValueError, 'incompatible'):
+                collect(root/'data.sqlite3', history=root/'history', run_id=run_id, symbols=['USDJPY'])
+            self.assertEqual(snapshot(db, run_id), before)
+            db.close()
+
     def test_failed_or_interrupted_append_removes_only_new_data_and_can_retry(self):
         for error_class in (RuntimeError, KeyboardInterrupt):
             with self.subTest(error=error_class), tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):

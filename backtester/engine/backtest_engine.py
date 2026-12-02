@@ -7,7 +7,7 @@ from ultimateBot.backtester.data.tick import Tick
 from ultimateBot.backtester.market.market_state import MarketState
 from ultimateBot.backtester.monitoring.trade_monitor import TradeMonitor
 from ultimateBot.backtester.monitoring.close_request import CloseReason, CloseRequest
-from ultimateBot.backtester.orders.order import PendingOrderProcessor, PendingOrderQueue
+from ultimateBot.backtester.orders.order import OrderType, PendingOrderProcessor, PendingOrderQueue
 from ultimateBot.backtester.orders.order_builder import OrderBuilder
 from ultimateBot.backtester.optimization.adaptive_strategy import AdaptiveStrategyOptimizer
 from ultimateBot.backtester.portfolio.portfolio import Portfolio
@@ -15,8 +15,9 @@ from ultimateBot.backtester.portfolio.position_manager import PositionManager
 from ultimateBot.backtester.reports.report_collector import ReportCollector
 from ultimateBot.backtester.reports.trade_report import TradeCloser
 from ultimateBot.backtester.execution.execution_model import ExecutionModel
+from ultimateBot.backtester.execution.entry_constraints import entry_stop_rejection
 from ultimateBot.backtester.risk.risk_manager import RiskManager
-from ultimateBot.backtester.strategy.signal import Signal, SignalSide
+from ultimateBot.backtester.strategy.signal import Signal, SignalEntryMode, SignalSide
 from ultimateBot.backtester.strategy.strategy import Strategy
 from ultimateBot.backtester.strategy.strategy_context import StrategyContext
 
@@ -63,6 +64,9 @@ class BacktestEngine:
       self.entry_rejection_counts = Counter()
       if adaptive_optimizer is not None:
          reports.add_trade_listener(adaptive_optimizer.on_trade_closed)
+      strategy_closed = getattr(strategy,'on_trade_closed',None)
+      if strategy_closed is not None:
+         reports.add_trade_listener(strategy_closed)
 
       self.market_state = market_state if market_state is not None else MarketState()
       self.pending_orders_processor = PendingOrderProcessor(PendingOrderQueue(), self.execution_model)
@@ -71,11 +75,21 @@ class BacktestEngine:
       self._cancel_disallowed_orders(tick)
       available_slots = max(0, self.risk_manager.risk_config.max_positions - len(self.portfolio.positions))
       execution_results = self.pending_orders_processor.on_tick(tick, max_fills=available_slots)
+      for order, reason in self.pending_orders_processor.rejections:
+         self._record_entry_rejection(order.strategy_entry_context, reason)
+         cancelled = getattr(self.strategy,'on_order_cancelled',None)
+         if cancelled is not None:
+            cancelled(order)
+         if self.learning_hooks is not None and hasattr(self.learning_hooks, "on_order_cancelled"):
+            self.learning_hooks.on_order_cancelled(order)
       for result in execution_results:
          position = self.position_manager.open_position(portfolio=self.portfolio, fill=result.fill, order=result.order)
          prepare_filled = getattr(self.strategy, "prepare_filled_position", None)
          if prepare_filled is not None:
             prepare_filled(position)
+         record_filled = getattr(self.strategy, "record_filled_order", None)
+         if record_filled is not None:
+            record_filled(position, result.order)
          self.trade_closer.prepare_position(position)
          entry_context = result.order.strategy_entry_context or {}
          if entry_context.get("entry_mode"):
@@ -107,19 +121,29 @@ class BacktestEngine:
          )
 
    def _cancel_disallowed_orders(self, tick: Tick) -> None:
-      if not self.trading_schedule.config.enabled:
+      strategy_rejection = (getattr(self.strategy, "pending_order_rejection", None)
+                            if getattr(self.strategy, "intrabar_entries", False) else None)
+      if not self.trading_schedule.config.enabled and strategy_rejection is None:
          return
       queue = self.pending_orders_processor.queue
       for symbol in queue.symbols():
          keep = []
          for order in queue.take_for_symbol(symbol):
-            reason = self.trading_schedule.pending_rejection(order.created_at, tick.timestamp)
+            reason = strategy_rejection(order, tick) if strategy_rejection is not None else None
+            if reason is None and self.trading_schedule.config.enabled:
+               reason = self.trading_schedule.pending_rejection(order.created_at, tick.timestamp)
             if reason is None:
                keep.append(order)
                continue
-            self.trading_schedule.stats["cancelled_pending_orders"] += 1
+            if reason == "superseded_swing":
+               self.strategy.counts["cancelled_by_swing"] += 1
+            else:
+               self.trading_schedule.stats["cancelled_pending_orders"] += 1
             if self.learning_hooks is not None and hasattr(self.learning_hooks, "on_order_cancelled"):
                self.learning_hooks.on_order_cancelled(order)
+            cancelled = getattr(self.strategy,'on_order_cancelled',None)
+            if cancelled is not None:
+               cancelled(order)
             print(f"[order-cancelled] order_id={order.order_id} symbol={order.symbol} "
                   f"timestamp={tick.timestamp.isoformat()} reason={reason}", flush=True)
          queue.restore_for_symbol(symbol, keep)
@@ -164,7 +188,11 @@ class BacktestEngine:
       if optimizer is not None:
          optimizer.shadow.on_tick(tick)
          optimizer.flush_closures(tick.timestamp)
+      entry_tick = getattr(self.strategy, "on_entry_tick", None) if getattr(self.strategy, "intrabar_entries", False) else None
+      tick_signals = entry_tick(tick) if entry_tick is not None and allow_entries else []
       self._process_pending_orders(tick)
+      for signal in tick_signals:
+         self._process_signal(signal, tick)
       batch = self.batcher.push(tick)
       if batch is not None and allow_entries:
          self._run_strategy(batch)
@@ -209,6 +237,16 @@ class BacktestEngine:
             print(f"[signal-rejected] symbol={signal.symbol} timestamp={signal.timestamp.isoformat()} "
                   f"reason={reason}", flush=True)
             return
+      # A closed-candle signal may carry an older batch quote. Entry validity
+      # always uses the latest quote already known at submission.
+      current = self.market_state.last_ticks.get(signal.symbol)
+      if current is None or current.timestamp != (self._market_clock or tick.timestamp):
+         current = tick
+      # Limit/stop entries can legitimately wait for a future quote to become
+      # valid; their executable quote is checked only when they would fill.
+      if (signal.side != SignalSide.HOLD and signal.entry_mode == SignalEntryMode.MARKET
+            and self._reject_entry_stop(signal, current, signal.stop_loss_price)):
+         return
       evaluation = self.risk_manager.evaluate(
          signal=signal,
          portfolio=self.portfolio,
@@ -219,15 +257,15 @@ class BacktestEngine:
             self.strategy.counts["rejected_by_risk"] += 1
             print(f"[signal-rejected] symbol={signal.symbol} timestamp={signal.timestamp.isoformat()} reason=risk_manager", flush=True)
          return
+      if (signal.side != SignalSide.HOLD and evaluation.order_type == OrderType.MARKET
+            and self._reject_entry_stop(signal, current, evaluation.stop_loss)):
+         return
 
       threshold = getattr(self.strategy,"regression_rules",{}).get("regression_max_spread_stop_ratio",0.)
       submission_details = {}
       if threshold and signal.side != SignalSide.HOLD:
          # The batch tick closes the signal candle. The live quote is already
          # known at submission and may have a different spread after a gap.
-         current = self.market_state.last_ticks.get(signal.symbol)
-         if current is None or current.timestamp != (self._market_clock or tick.timestamp):
-            current = tick
          risk_distance = abs(evaluation.entry_price-evaluation.stop_loss)
          spread = current.ask-current.bid
          ratio = spread/risk_distance if risk_distance > 0 else float("inf")
@@ -249,6 +287,9 @@ class BacktestEngine:
             order,
             self.strategy.get_analysis_interval(order.symbol),
          )
+      strategy_prepare_order = getattr(self.strategy, "prepare_order", None)
+      if strategy_prepare_order is not None:
+         strategy_prepare_order(order, evaluation)
       if self.learning_hooks is not None:
          self.learning_hooks.prepare_order(order, evaluation, signal, tick)
       self.trade_closer.prepare_order(order)
@@ -281,6 +322,22 @@ class BacktestEngine:
          flush=True,
       )
 
+   def _record_entry_rejection(self, context, reason) -> None:
+      branch = (context or {}).get("entry_mode", "unknown")
+      self.entry_rejection_counts[(branch, reason)] += 1
+      if getattr(self.strategy, "fill_on_signal_release", False):
+         self.strategy.counts["rejected_by_entry"] += 1
+
+   def _reject_entry_stop(self, signal, tick, stop_loss) -> bool:
+      reason = entry_stop_rejection(is_buy=signal.side == SignalSide.BUY,
+                                    stop_loss=stop_loss, bid=tick.bid, ask=tick.ask)
+      if reason is None:
+         return False
+      self._record_entry_rejection(signal.entry_context, reason)
+      print(f"[signal-rejected] symbol={signal.symbol} timestamp={signal.timestamp.isoformat()} "
+            f"reason={reason} bid={tick.bid} ask={tick.ask} stop_loss={stop_loss}", flush=True)
+      return True
+
    def _hybrid_symbol_busy(self, symbol: str) -> bool:
       return (getattr(self.strategy, "regression_rules", {}).get("regression_entry_mode") == "hybrid"
               and (self.portfolio.has_open_position(symbol)
@@ -297,6 +354,13 @@ class BacktestEngine:
       snapshot = (self.trade_dataset.snapshot_for_order(order, decision_at)
                   if self.trade_dataset is not None else None)
       if self.trade_validator is not None and not self.trade_validator.before_order(order, decision_at, snapshot):
+         return False
+      before_order = getattr(self.strategy,'before_order',None)
+      reason = before_order(order,decision_at) if before_order is not None else None
+      if reason:
+         self._record_entry_rejection(order.strategy_entry_context,reason)
+         print(f'[order-rejected] order_id={order.order_id} symbol={order.symbol} '
+               f'timestamp={decision_at.isoformat()} reason={reason}',flush=True)
          return False
       if self.trade_dataset is not None:
          self.trade_dataset.on_order_created(order, decision_at, snapshot)

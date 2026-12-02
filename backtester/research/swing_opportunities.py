@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
@@ -16,7 +17,8 @@ import pandas as pd
 
 from ultimateBot.backtester.data.tick import Tick
 from ultimateBot.backtester.embeddings.trade_dataset import code_provenance
-from ultimateBot.backtester.execution.execution_model import ExecutionModel
+from ultimateBot.backtester.execution.execution_model import ExecutionModel, ExecutionRejection
+from ultimateBot.backtester.execution.entry_constraints import ENTRY_STOP_POLICY, ZERO_RISK_ULPS, initial_risk_distance
 from ultimateBot.backtester.market.candle_builder import Candle
 from ultimateBot.backtester.monitoring.trade_monitor import TradeMonitor
 from ultimateBot.backtester.monitoring.trailing_stop import TrailingStopManager
@@ -27,8 +29,6 @@ from ultimateBot.backtester.research.swing_series import (
 )
 
 OPPORTUNITY_SCHEMA="unrestricted_independent_swing_orders_with_stop_buffer_v1"
-
-
 def instant(ms):
     return datetime.fromtimestamp(float(ms) / 1000, timezone.utc)
 
@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS swing_events(
  status TEXT NOT NULL, opened_at TEXT, entry_price REAL, initial_risk REAL, quantity REAL,
  closed_at TEXT, exit_price REAL, close_reason TEXT, pnl REAL, pnl_r REAL,
  mfe_r REAL, mae_r REAL, trailing_steps INTEGER, mean_quote_volume REAL,
- swing_id TEXT, variant_index INTEGER NOT NULL DEFAULT 0, stop_buffer_pips REAL);
+ swing_id TEXT, variant_index INTEGER NOT NULL DEFAULT 0, stop_buffer_pips REAL, take_profit REAL);
 CREATE INDEX IF NOT EXISTS swing_events_run_time ON swing_events(run_id,confirmed_at);
 CREATE VIEW IF NOT EXISTS swing_event_labels AS
  SELECT e.*,
@@ -141,7 +141,7 @@ def connect(database):
         with db:
             db.execute('ALTER TABLE swing_events ADD COLUMN mean_quote_volume REAL')
     for table, columns in {'swing_events': {'swing_id': 'TEXT', 'variant_index': 'INTEGER NOT NULL DEFAULT 0',
-                                          'stop_buffer_pips': 'REAL'},
+                           'stop_buffer_pips': 'REAL', 'take_profit': 'REAL'},
                            'swing_contexts': {'shared_context_id': 'INTEGER REFERENCES swing_contexts(context_id)'}}.items():
         present = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
         with db:
@@ -263,24 +263,64 @@ def store_context(db, event_ids, window, points, interval, as_of, feature_schema
 
 
 def read_day(path, symbol, *, include_volume=False):
+    path = Path(path)
     columns = ['timestamp', 'bid', 'ask'] + (['bv', 'av'] if include_volume else [])
+
+    def invalid_row(frame, invalid, message):
+        row = frame.loc[invalid].iloc[0]
+        line = int(row.name) + 1
+        return ValueError(f"{path}:{line}: {message}. Restore/re-export this day from JForex; do not skip quotes.")
+
     try:
         frame = pd.read_csv(path, sep="\t", header=None, encoding="utf-8-sig", float_precision="round_trip",
                             names=["frame", "symbol", "timestamp", "session", "sequence", "bid", "ask", "bv", "av"],
-                            usecols=[0, 1, 2, 5, 6] + ([7, 8] if include_volume else []))
+                            usecols=[0, 1, 2, 5, 6] + ([7, 8] if include_volume else []),
+                            low_memory=False, skip_blank_lines=False)
     except pd.errors.EmptyDataError:
         return pd.DataFrame(columns=columns)
-    if not frame.symbol.eq(symbol).all() or not frame.frame.isin(("START", "STOP", "QUOTE")).all():
-        raise ValueError(f"Unexpected tick file contract: {path}")
+    except (pd.errors.ParserError, UnicodeError) as exc:
+        raise ValueError(f"Cannot parse tick file {path}: {exc}. Restore/re-export this day from JForex.") from exc
+    invalid = ~frame.symbol.eq(symbol) | ~frame.frame.isin(("START", "STOP", "QUOTE"))
+    if invalid.any():
+        row = frame.loc[invalid].iloc[0]
+        raise invalid_row(frame, invalid, f"Unexpected tick file contract: expected {symbol} START/QUOTE/STOP, "
+                          f"got frame={row['frame']!r}, symbol={row['symbol']!r}, timestamp={row['timestamp']!r}")
+    lower = milliseconds(datetime.fromisoformat(path.stem).replace(tzinfo=timezone.utc))
+    if frame.frame.isin(("START", "STOP")).any():
+        if (frame.frame.iloc[0] != "START" or frame.frame.iloc[-1] != "STOP"
+                or frame.frame.eq("START").sum() != 1 or frame.frame.eq("STOP").sum() != 1):
+            raise ValueError(f"{path}:{int(frame.index[-1]) + 1}: Incomplete or inconsistent JForex START/STOP envelope. "
+                             "Restore/re-export this day from JForex.")
+        edges = frame.iloc[[0, -1]]
+        invalid = pd.to_numeric(edges.timestamp, errors="coerce").to_numpy() != [lower, lower + 86399999]
+        if invalid.any():
+            raise invalid_row(edges, invalid, "Invalid JForex START/STOP timestamp")
+        with path.open("rb") as stream:
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                raise ValueError(f"{path}:{int(frame.index[-1]) + 1}: Truncated final JForex frame; re-export this day.")
     frame = frame.loc[frame.frame == "QUOTE", columns].copy()
-    values = frame.to_numpy(dtype=np.float64)
-    if (not np.isfinite(values).all() or (values[:, 1:3] <= 0).any()
-            or include_volume and (values[:, 3:] < 0).any()
-            or (values[:, 2] < values[:, 1]).any() or (np.diff(values[:, 0]) < 0).any()):
-        raise ValueError(f"Invalid or crossed/out-of-order quotes: {path}")
-    if len(values) and any(instant(ms).date() != date.fromisoformat(path.stem) for ms in (values[0, 0], values[-1, 0])):
-        raise ValueError(f"Quote dates do not match the daily file: {path}")
-    return frame
+    try:
+        values = frame.to_numpy(dtype=np.float64)
+    except (ValueError, TypeError) as exc:
+        for column in columns:
+            invalid = pd.to_numeric(frame[column], errors="coerce").isna()
+            if invalid.any():
+                raise invalid_row(frame, invalid, f"Invalid numeric quote field {column!r}") from exc
+        raise ValueError(f"Invalid numeric quotes: {path}") from exc
+    invalid = ~np.isfinite(values).all(axis=1) | (values[:, 1:3] <= 0).any(axis=1)
+    invalid |= values[:, 2] < values[:, 1]
+    if include_volume:
+        invalid |= (values[:, 3:] < 0).any(axis=1)
+    if len(values):
+        invalid[1:] |= np.diff(values[:, 0]) < 0
+    if invalid.any():
+        raise invalid_row(frame, invalid, "Invalid or crossed/out-of-order quotes")
+    invalid = (values[:, 0] < lower) | (values[:, 0] >= lower + 86400000) | (values[:, 0] % 1 != 0)
+    if invalid.any():
+        raise invalid_row(frame, invalid, "Quote dates do not match the daily file or timestamp is not integer milliseconds")
+    # Return numeric columns even if pandas inferred mixed representations.
+    return pd.DataFrame(values, index=frame.index, columns=columns)
 
 
 def day_candles(frame, interval_seconds):
@@ -317,10 +357,23 @@ class OpportunitySimulator:
         self.manager, self.monitor = TrailingStopManager(), TradeMonitor()
         self.execution = ExecutionModel()
         self.next_trade_id = 1
+        self.stop_overrides = {}
+        self.take_profits = {}
 
-    def add(self, event_id, symbol, swing, variant_index=0):
+    def add(self, event_id, symbol, swing, variant_index=0, *, stop_price=None, take_profit_r=None):
+        # Other collectors can freeze an absolute structural stop at signal time.
+        # Legacy pip-grid callers retain their original execution semantics.
+        if stop_price is not None:
+            if not math.isfinite(stop_price) or stop_price <= 0:
+                raise ValueError("An absolute stop must be positive and finite")
+            self.stop_overrides[event_id] = float(stop_price)
+        if take_profit_r is not None:
+            if not math.isfinite(take_profit_r) or take_profit_r <= 0:
+                raise ValueError('Fixed take profit must be a positive finite R multiple')
+            self.take_profits[event_id] = take_profit_r
         self.db.execute("UPDATE swing_events SET pivot_price=?,stop_price=? WHERE event_id=?",
-                        (swing.price, self.config.stop_for(swing, symbol, variant_index), event_id))
+                        (swing.price, self.stop_overrides.get(event_id,
+                            self.config.stop_for(swing, symbol, variant_index)), event_id))
         self.pending.append((event_id, symbol, swing, variant_index))
 
     def process(self, quotes: np.ndarray):
@@ -338,42 +391,51 @@ class OpportunitySimulator:
             if index == len(quotes):
                 if quotes[-1, 0] >= milliseconds(expiry):
                     self.db.execute("UPDATE swing_events SET status='expired' WHERE event_id=?", (event_id,))
+                    self.stop_overrides.pop(event_id, None)
+                    self.take_profits.pop(event_id, None)
                 else:
                     still_pending.append((event_id, symbol, swing, variant_index))
                 continue
             if quotes[index, 0] >= milliseconds(expiry):
                 self.db.execute("UPDATE swing_events SET status='expired' WHERE event_id=?", (event_id,))
+                self.stop_overrides.pop(event_id, None)
+                self.take_profits.pop(event_id, None)
                 continue
             ms, bid, ask = quotes[index]
             tick = Tick(instant(ms), symbol, bid, ask, 0, 0)
             side = OrderSide.BUY if swing.side > 0 else OrderSide.SELL
-            order = OrderRequest(self.next_trade_id, symbol, created, created,
-                                 created + timedelta(seconds=self.config.execution_delay_seconds), side, 1.,
-                                 expires_at=expiry)
-            result = self.execution.try_execute(order, tick)
-            assert result is not None
-            entry = result.fill.price
-            stop = self.config.stop_for(swing, symbol, variant_index)
+            stop = self.stop_overrides.pop(event_id, self.config.stop_for(swing, symbol, variant_index))
             if stop <= 0:
                 raise ValueError("The requested stop buffer produces a nonpositive stop price")
-            risk = abs(entry - stop)
-            quantity = self.config.risk_cash / risk if risk else 1.
+            order = OrderRequest(self.next_trade_id, symbol, created, created,
+                                 created + timedelta(seconds=self.config.execution_delay_seconds), side, 1.,
+                                 expires_at=expiry, stop_loss=stop)
+            result = self.execution.try_execute(order, tick)
+            tp_r = self.take_profits.pop(event_id, None)
+            assert result is not None
+            if isinstance(result, ExecutionRejection):
+                self.db.execute("UPDATE swing_events SET status=? WHERE event_id=?", (result.reason, event_id))
+                continue
+            entry = result.fill.price
+            risk = initial_risk_distance(entry, stop)
+            quantity = self.config.risk_cash / risk
             position = Position(self.next_trade_id, symbol, side, quantity, tick.timestamp, entry, stop,
                                 trailing_stop_activation_price=entry + swing.side * self.config.trailing_start_r * risk,
                                 trailing_stop_enabled=True)
+            self._configure_take_profit(event_id, position, tp_r)
             if self.config.max_holding_seconds:
                 position.close_after = tick.timestamp+timedelta(seconds=self.config.max_holding_seconds)
             self.next_trade_id += 1
             self.positions[event_id] = position
             self.db.execute("""UPDATE swing_events SET status='open',opened_at=?,entry_price=?,initial_risk=?,quantity=?
                                WHERE event_id=?""", (tick.timestamp.isoformat(), entry, risk, quantity, event_id))
-            # No risk veto: even a stop already crossed at the fill yields a real
-            # observed immediate loss. A zero-distance R stays NULL, never invented.
+            # Actual exits after a valid entry keep their observed quote price.
             request = self.monitor.check(position, tick)
             if request is not None:
                 self._close(event_id, position, request)
                 continue
-            self.manager.prepare_position(position)
+            if position.trailing_stop_enabled:
+                self.manager.prepare_position(position)
             self._advance(event_id, position, quotes, index + 1)
         self.pending = still_pending
 
@@ -384,9 +446,10 @@ class OpportunitySimulator:
             end = index
             if self.accelerated:
                 state = position.trailing_stop_state
-                threshold = state.activation_price + direction * ((state.steps + 1) if state.active else 0) * state.initial_stop_distance
+                threshold = (state.activation_price + direction * ((state.steps + 1) if state.active else 0) * state.initial_stop_distance
+                             if state is not None else position.take_profit)
                 # Conservative ULP envelope admits harmless extra callbacks near a step.
-                tolerance = 8 * np.maximum(np.spacing(np.abs(prices[index:])), math.ulp(abs(threshold))) if state.active else 0.
+                tolerance = 8 * np.maximum(np.spacing(np.abs(prices[index:])), math.ulp(abs(threshold))) if state is not None and state.active else 0.
                 mask = (direction * (prices[index:] - position.stop_loss) <= 0) | (direction * (prices[index:] - threshold) >= -tolerance)
                 if position.close_after is not None:
                     mask |= quotes[index:, 0] >= milliseconds(position.close_after)
@@ -398,13 +461,26 @@ class OpportunitySimulator:
             ms, bid, ask = quotes[end]
             tick = Tick(instant(ms), position.symbol, bid, ask, 0, 0)
             request = self.monitor.check(position, tick)
-            if request is None:
+            if request is None and position.trailing_stop_enabled:
                 self.manager.update(position, tick)
                 request = self.monitor.check(position, tick)
             if request is not None:
                 self._close(event_id, position, request)
                 return
             index = end + 1
+
+    def _configure_take_profit(self, event_id, position, tp_r):
+        if tp_r is None:
+            return
+        direction = 1 if position.side == OrderSide.BUY else -1
+        target = position.entry_price + direction * abs(position.entry_price-position.stop_loss) * tp_r
+        if not math.isfinite(target) or target <= 0:
+            raise ValueError('The fixed take-profit grid produces an invalid price')
+        position.take_profit = target
+        position.trailing_stop_enabled = False
+        position.trailing_stop_activation_price = None
+        position.trailing_stop_state = None
+        self.db.execute('UPDATE swing_events SET take_profit=? WHERE event_id=?', (target,event_id))
 
     def _close(self, event_id, position, request):
         direction = 1 if position.side == OrderSide.BUY else -1
@@ -442,12 +518,47 @@ def existing_collection(database, run_id):
             raise ValueError('Adding symbols requires a completed collection; wait for the running collector to finish')
         parameters = json.loads(row['parameters_json'])
         if (parameters.get('opportunity_schema') != OPPORTUNITY_SCHEMA
+                or parameters.get('entry_stop_policy') != ENTRY_STOP_POLICY
                 or parameters.get('swing_schema') != SWING_SCHEMA or parameters.get('feature_schema') not in FEATURE_SCHEMAS
                 or parameters.get('risk_management_filters') is not False):
             raise ValueError('Cannot extend an incompatible swing collection')
         return dict(row), parameters
     finally:
         db.close()
+
+
+def history_files(history, symbol, start, end):
+    """Enumerate daily exports without hiding unreadable source directories."""
+    root = Path(history) / symbol
+    try:
+        years = os.scandir(root)
+    except FileNotFoundError:
+        return []
+    files = []
+    try:
+        with years:
+            for year in years:
+                if not year.is_dir():
+                    continue
+                if year.name.isdecimal() and not start.year <= int(year.name) <= end.year:
+                    continue
+                with os.scandir(year.path) as months:
+                    for month in months:
+                        if not month.is_dir():
+                            continue
+                        if (year.name.isdecimal() and month.name.isdecimal()
+                                and not (start.year, start.month) <= (int(year.name), int(month.name)) <= (end.year, end.month)):
+                            continue
+                        with os.scandir(month.path) as days:
+                            for day in days:
+                                path = Path(day.path)
+                                if (path.suffix == '.tsv' and day.is_file()
+                                        and start <= date.fromisoformat(path.stem) <= end):
+                                    files.append(path)
+    except OSError as error:
+        raise OSError(f'Cannot enumerate tick history for {symbol}: {error}. '
+                      'Check the source directories and filesystem before collecting.') from error
+    return sorted(files)
 
 
 def collect(database, *, history, symbols, start: date | None = None, end: date | None = None, config=None,
@@ -495,8 +606,7 @@ def collect(database, *, history, symbols, start: date | None = None, end: date 
                 'added_symbols': [], 'skipped_existing_symbols': already_collected}
     files = {}
     for symbol in symbols:
-        files[symbol] = sorted(p for p in (Path(history) / symbol).glob("*/*/*.tsv")
-                               if start <= date.fromisoformat(p.stem) <= end)
+        files[symbol] = history_files(history, symbol, start, end)
         if not files[symbol]:
             raise ValueError(f"No tick files for {symbol} in the requested dates")
     manifest = [[str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns] for paths in files.values() for p in paths]
@@ -504,6 +614,7 @@ def collect(database, *, history, symbols, start: date | None = None, end: date 
     parameters = {"config": asdict(config), "windows": [asdict(w) for w in windows], "symbols": list(symbols),
                   "start": str(start), "end": str(end), "swing_schema": SWING_SCHEMA,
                   "opportunity_schema":OPPORTUNITY_SCHEMA,"risk_management_filters":False,
+                  "entry_stop_policy": ENTRY_STOP_POLICY,
                   "feature_schema": feature_schema, "feature_names": feature_names(feature_schema),
                   "store_contexts": store_contexts,
                   "independent_opportunities": True, "accelerated": accelerated,

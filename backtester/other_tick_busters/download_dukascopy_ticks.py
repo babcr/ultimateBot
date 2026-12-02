@@ -32,8 +32,8 @@ if str(SCRIPT_DIR) not in sys.path:
 from DukascopyTick import DukascopyTick
 from ITick import QuoteTick
 
-DEFAULT_OUTPUT_DIR = Path(r"D:\ticks")
-DEFAULT_CACHE_DIR = Path(r"D:\dukascopy_cache")
+DEFAULT_OUTPUT_DIR = Path(r"C:\ticks")
+DEFAULT_CACHE_DIR = Path(r"C:\dukascopy_cache")
 DEFAULT_START_DATE = date(2020, 1, 1)
 DEFAULT_SYMBOLS = (
     "EURGBP",

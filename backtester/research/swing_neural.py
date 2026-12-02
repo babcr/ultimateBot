@@ -394,7 +394,7 @@ def fit(data, output, config=NeuralConfig(), *, resume=False, stop_after_batches
     evaluation = evaluate_predictions(data.y[validation], predictions, selected['threshold'], normalization['target_mean'], selection)
     qualified = evaluation['improvement_over_constant'] > 0 and selected['total_r'] > 0
     source = data.source
-    available = datetime.fromisoformat(source['protocol']['validation_end']).replace(tzinfo=timezone.utc)+timedelta(days=1)
+    available = ResearchProtocol(**source['protocol']).observation_bounds[1]
     digest = _sha(output/'best.pt')
     metadata = dict(version=MODEL_VERSION, model_type='swing-nn', target='pnl-r', prediction_unit='R',
         feature_schema=FEATURE_SCHEMA, swing_schema=SWING_SCHEMA, opportunity_schema=OPPORTUNITY_SCHEMA,
@@ -594,7 +594,7 @@ def frozen_test(database, *, directory, run_id=None, start, end, output_dir, thr
     resolver = SwingNeuralResolver(directory, threads=threads, device=device)
     meta = resolver.metadata
     if min_samples < 1 or day_start(start) < datetime.fromisoformat(meta['available_after']) or day_start(start) > day_start(end):
-        raise ValueError('Neural test must follow validation and have a positive sample minimum')
+        raise ValueError('Neural test must follow training and validation and have a positive sample minimum')
     output = Path(output_dir).resolve()
     if output.exists() and any(output.iterdir()):
         raise ValueError('Use a new neural test output directory')

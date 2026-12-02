@@ -260,6 +260,69 @@ with patch.object(swing_contexts, 'swing_features', side_effect=crash_during_sec
 
 
 class WindowSearchTests(unittest.TestCase):
+    def test_ts2vec_earlier_validation_builds_both_periods_and_keeps_phase_assignments(self):
+        protocol = ResearchProtocol(PROTOCOL.validation_start, PROTOCOL.validation_end,
+                                    PROTOCOL.train_start, PROTOCOL.train_end)
+        case = self
+        encoding_phases = []
+
+        class EncoderStub:
+            def __init__(self, config, **kwargs):
+                self.config = config
+                self.model_id = 'historical-protocol-test'
+
+            def fit(self, sequences, *, observed_at, cutoff, checkpoint, provenance):
+                case.assertTrue(all(protocol.bounds[0] <= at < protocol.bounds[1] for at in observed_at))
+                case.assertFalse(provenance['validation_inputs_used_for_fit'])
+                self.metadata = dict(available_after=cutoff.isoformat(), training_plan={})
+                checkpoint.write_bytes(b'encoder stub for partition control flow')
+                return self
+
+            def encode(self, sequences, *, observed_at, training_reconstruction=False):
+                case.assertTrue(training_reconstruction)
+                encoding_phases.append('train' if min(observed_at) >= protocol.bounds[0] else 'validation')
+                return np.ones((len(sequences), self.config.output_dims), dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            path = root/'research.sqlite3'
+            db = database(path)
+            # Keep the declared window, but reconstruct its deferred contexts.
+            db.execute('DELETE FROM swing_contexts')
+            parameters = json.loads(db.execute('SELECT parameters_json FROM swing_runs').fetchone()[0])
+            parameters['store_contexts'] = False
+            db.execute('UPDATE swing_runs SET parameters_json=?', (json.dumps(parameters),))
+            db.commit()
+            db.close()
+            selected = TrainingSelection(pairs=(2,))
+            plan = search_plan(path, run_id='raw', config=CONFIG, encoder_config=ENCODER,
+                               protocol=protocol, selection=selected)
+            self.assertEqual(plan['protocol']['validation_end'], PROTOCOL.train_end)
+            self.assertEqual(plan['context_build_preflight']['start'], '2024-01-01T00:00:00+00:00')
+            self.assertEqual(plan['context_build_preflight']['before'], '2024-01-10T00:00:00+00:00')
+            with patch('ultimateBot.backtester.research.swing_resolver.SwingEncoder', EncoderStub):
+                result = train(path, run_id='raw', output_dir=root/'models', config=CONFIG,
+                               encoder_config=ENCODER, protocol=protocol, selection=selected)
+            self.assertEqual(encoding_phases, ['train', 'validation'])
+            metadata = json.loads((Path(result['selected_directory'])/'metadata.json').read_text())
+            self.assertEqual(metadata['available_after'], '2024-01-10T00:00:00+00:00')
+            db = connect(path)
+            try:
+                rows = db.execute('''SELECT a.phase, a.encoder_training, c.context_end
+                    FROM swing_assignments a JOIN swing_contexts c USING(context_id)''').fetchall()
+                self.assertTrue(rows)
+                for row in rows:
+                    training = row['context_end'] >= '2024-01-06'
+                    self.assertEqual(row['phase'], 'train' if training else 'validation')
+                    self.assertEqual(row['encoder_training'], int(training))
+                predictions = db.execute('''SELECT p.phase, c.context_end FROM swing_predictions p
+                    JOIN swing_contexts c USING(context_id)''').fetchall()
+                self.assertTrue(predictions)
+                for row in predictions:
+                    self.assertEqual(row['phase'], 'train' if row['context_end'] >= '2024-01-06' else 'validation')
+            finally:
+                db.close()
+
     def test_label_ranking_and_representative_ignore_pnl_across_depths(self):
         trials = []
         for depth,labels in ((3,[100.,.1,.2]),(5,[3.,4.,5.])):

@@ -192,21 +192,75 @@ class SwingSimulationTests(unittest.TestCase):
         sim.finish(START+30*HOUR)
         self.assertEqual(db.execute("SELECT status,pnl FROM swing_events").fetchone()[:],("open",None))
 
-    def test_stop_already_crossed_executes_and_records_immediate_loss_without_risk_veto(self):
+    def test_stop_already_crossed_rejects_entry_and_never_retries_on_a_rebound(self):
         t = milliseconds(START+2*HOUR)
-        db, _ = self.simulate([[t+1,99.9,100.1]])
+        db, sim = self.simulate([[t+1,99.9,100.1], [t+2,101.,101.1]])
         row=db.execute("SELECT status,pnl_r,opened_at,closed_at FROM swing_events").fetchone()
-        self.assertEqual(row['status'],'closed')
-        self.assertAlmostEqual(row['pnl_r'],-2.)
-        self.assertEqual(row['opened_at'],row['closed_at'])
+        self.assertEqual(row[:], ('stop_already_crossed', None, None, None))
+        self.assertFalse(sim.pending)
+        self.assertFalse(sim.positions)
 
-    def test_zero_risk_distance_still_records_trade_and_pnl_without_inventing_r(self):
+    def test_zero_risk_distance_rejects_entry_without_a_label(self):
         t=milliseconds(START+2*HOUR)
         db,_=self.simulate([[t+1,99.9,100.]])
         row=db.execute('SELECT status,pnl,pnl_r FROM swing_events').fetchone()
-        self.assertEqual(row['status'],'closed')
-        self.assertLess(row['pnl'],0.)
-        self.assertIsNone(row['pnl_r'])
+        self.assertEqual(row[:], ('stop_already_crossed', None, None))
+
+    def test_roundoff_risk_is_rejected_for_buy_sell_and_zero_spread(self):
+        # Real USDCHF failure: a one-ULP denominator produced -630503947832 R.
+        t = milliseconds(START + 2 * HOUR)
+        for selling in (False, True):
+            for spread in (0., .00007):
+                for accelerated in (False, True):
+                    with self.subTest(selling=selling, spread=spread, accelerated=accelerated):
+                        entry = .91507
+                        stop = np.nextafter(entry, np.inf if selling else -np.inf)
+                        swing = SwingPoint('high' if selling else 'low', stop, START, START, START + 2 * HOUR)
+                        bid, ask = (entry, entry + spread) if selling else (entry - spread, entry)
+                        db, sim = self.simulate([[t + 1, bid, ask]], swing, accelerated=accelerated)
+                        row = db.execute('SELECT status,initial_risk,quantity,pnl,pnl_r FROM swing_events').fetchone()
+                        self.assertEqual(row['status'], 'stop_already_crossed' if spread else 'zero_initial_risk')
+                        self.assertIsNone(row['initial_risk'])
+                        self.assertIsNone(row['quantity'])
+                        self.assertIsNone(row['pnl'])
+                        self.assertIsNone(row['pnl_r'])
+                        self.assertFalse(sim.positions)
+
+    def test_real_small_risk_with_valid_entry_keeps_its_uncapped_gap_loss(self):
+        t = milliseconds(START + 2 * HOUR)
+        entry, stop, bid = .91507, .915069, .915
+        swing = SwingPoint('low', stop, START, START, START + 2 * HOUR)
+        db, _ = self.simulate([[t + 1, entry, entry], [t + 2, bid, bid + .00001]], swing)
+        row = db.execute('SELECT initial_risk,quantity,pnl_r FROM swing_events').fetchone()
+        self.assertEqual(row['initial_risk'], entry - stop)
+        self.assertAlmostEqual(row['pnl_r'], (bid - entry) / (entry - stop))
+        self.assertLess(row['pnl_r'], -60.)  # A later gap is retained at its actual exit quote.
+
+    def test_minus_67r_eurusd_event_and_sell_mirror_are_rejected_in_both_replays(self):
+        t = milliseconds(START + 2 * HOUR)
+        stop = 1.1015571687242798
+        for selling in (False, True):
+            for accelerated in (False, True):
+                with self.subTest(selling=selling, accelerated=accelerated):
+                    swing = SwingPoint('low', 1.10174, START, START, START + 2 * HOUR)
+                    quotes = np.asarray([[t + 18067, 1.10137, 1.10156], [t + 19000, 1.102, 1.1021]])
+                    price = stop
+                    if selling:
+                        swing = replace(swing, kind='high', price=2.2 - swing.price)
+                        quotes = np.column_stack((quotes[:, 0], 2.2 - quotes[:, 2], 2.2 - quotes[:, 1]))
+                        price = 2.2 - stop
+                    db = memory_db()
+                    self.addCleanup(db.close)
+                    add_event(db, swing)
+                    sim = OpportunitySimulator(db, OpportunityConfig(), accelerated)
+                    sim.add('event', 'EURUSD', swing, stop_price=price)
+                    sim.process(quotes)
+                    row = db.execute('SELECT status,opened_at,entry_price,quantity,pnl_r,stop_price FROM swing_events').fetchone()
+                    self.assertEqual(row[:5], ('stop_already_crossed', None, None, None, None))
+                    self.assertEqual(row['stop_price'], price)
+                    self.assertFalse(sim.pending)
+                    self.assertFalse(sim.stop_overrides)
+                    self.assertFalse(sim.positions)
 
     def test_buffer_moves_both_stops_outward_and_recomputes_initial_risk(self):
         t=milliseconds(START+2*HOUR)

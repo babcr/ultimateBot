@@ -410,7 +410,11 @@ class RiskManager:
             entry_mode = SignalEntryMode.LIMIT
 
         if entry_mode == SignalEntryMode.LIMIT:
-            if side == OrderSide.BUY:
+            if signal.limit_price is not None:
+                if not isfinite(signal.limit_price) or signal.limit_price <= 0:
+                    raise ValueError("Explicit limit price must be positive and finite")
+                entry_price = signal.limit_price
+            elif side == OrderSide.BUY:
                 entry_price = tick.bid - volatility.entry_offset
             else:
                 entry_price = tick.ask + volatility.entry_offset

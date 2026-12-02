@@ -102,7 +102,7 @@ def worker(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--history", type=Path, default=Path("D:/jforex_history"))
+    parser.add_argument("--history", type=Path, default=Path("C:/jforex_history"))
     parser.add_argument("--symbol", default="EURUSD")
     parser.add_argument("--date", type=date.fromisoformat, default=date(2020, 1, 2))
     parser.add_argument("--sample-minutes", type=int, default=120)

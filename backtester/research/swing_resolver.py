@@ -234,13 +234,20 @@ class ResearchProtocol:
 
     def __post_init__(self):
         a,b,c,d = (date.fromisoformat(v) for v in (self.train_start,self.train_end,self.validation_start,self.validation_end))
-        if not a <= b < c <= d:
-            raise ValueError("Require train_start <= train_end < validation_start <= validation_end")
+        if a > b or c > d:
+            raise ValueError("Require train_start <= train_end and validation_start <= validation_end")
+        if not (b < c or d < a):
+            raise ValueError("Training and validation periods must not overlap")
 
     @property
     def bounds(self):
         return (day_start(self.train_start), day_start(self.train_end)+timedelta(days=1),
                 day_start(self.validation_start), day_start(self.validation_end)+timedelta(days=1))
+
+    @property
+    def observation_bounds(self):
+        train_start, train_end, validation_start, validation_end = self.bounds
+        return min(train_start, validation_start), max(train_end, validation_end)
 
 
 def purged_split(records, protocol, config):
@@ -455,7 +462,8 @@ def train(database, *, run_id=None, output_dir, config=ResolverConfig(), encoder
         window_placeholders = ','.join('?' for _ in keys)
         train_start,train_end,validation_start,validation_end = protocol.bounds
         from ultimateBot.backtester.research.swing_contexts import ensure_windows
-        ensure_windows(db, run_id, windows, start=train_start, before=validation_end, symbols=symbols)
+        observed_start, observed_end = protocol.observation_bounds
+        ensure_windows(db, run_id, windows, start=observed_start, before=observed_end, symbols=symbols)
         event_source = 'swing_event_labels' if config.target in TRAILING_TARGETS else 'swing_events'
         target_filter = 'AND e.trailing_step_1_label IS NOT NULL' if config.target in TRAILING_TARGETS else ''
         common = [dict(r) for r in db.execute(f"""SELECT e.*,min(c.information_start) AS information_start
@@ -546,15 +554,17 @@ def train(database, *, run_id=None, output_dir, config=ResolverConfig(), encoder
                 lookup = dict(zip(unique, encoded))
                 return np.stack([lookup[r['payload_context_id']] for r in records])
             training_vectors = encode_rows(pretrain, training_reconstruction=True)
-            validation_vectors = encode_rows(validation_rows)
+            # Earlier validation is an explicit historical evaluation; the
+            # encoder still fits only the training contexts above.
+            validation_vectors = encode_rows(validation_rows, training_reconstruction=validation_end <= train_start)
             vectors = np.concatenate((training_vectors,validation_vectors))
             with db:
                 db.executemany("INSERT INTO swing_embeddings VALUES(?,?,?)",
                                [(r["context_id"], encoder.model_id, v.astype("<f4").tobytes()) for r, v in zip(observed, vectors)])
                 eligible_ids = {r["event_id"] for samples in partitions.values() for r in samples}
                 db.executemany("INSERT INTO swing_assignments VALUES(?,?,?,?,?)",
-                    [(experiment_id,r["context_id"],"train" if at(r["context_end"])<train_end else "validation",
-                      int(at(r["context_end"])<train_end),int(r["event_id"] in eligible_ids)) for r in observed])
+                    [(experiment_id,r["context_id"],"train" if train_start <= at(r["context_end"]) < train_end else "validation",
+                      int(train_start <= at(r["context_end"]) < train_end),int(r["event_id"] in eligible_ids)) for r in observed])
             indexed = {r["event_id"]: (r, v) for r, v in zip(observed, vectors)}
             interval = parameters["config"]["interval_seconds"]
             full, base = {}, {}
@@ -588,7 +598,7 @@ def train(database, *, run_id=None, output_dir, config=ResolverConfig(), encoder
                         "scope": {**scope, "window_keys": [key]},
                         "feature_names": [f"embedding_{i:03d}" for i in range(encoder_config.output_dims)] + TABULAR_FEATURES
                             + (['stop_buffer_ratio'] if uses_stop_distance(parameters['config']) else []),
-                        "target": config.target, "threshold": threshold, "available_after": validation_end.isoformat(),
+                        "target": config.target, "threshold": threshold, "available_after": observed_end.isoformat(),
                         "target_definition": target_definition(config.target),
                         "selection_objective": selection_objective(config.target),
                         "validation_qualified": report['validation_qualified'],
@@ -625,7 +635,7 @@ def train(database, *, run_id=None, output_dir, config=ResolverConfig(), encoder
                 accepted = acceptance_mask(all_predictions, threshold, policy)
                 base_accepted = acceptance_mask(all_baseline, baseline_threshold, policy)
                 db.executemany("INSERT INTO swing_predictions VALUES(?,?,?,?,?,?,?)",
-                    [(resolver_id,r['context_id'],'train' if at(r['context_end'])<train_end else 'validation',float(value),
+                    [(resolver_id,r['context_id'],'train' if train_start <= at(r['context_end']) < train_end else 'validation',float(value),
                       int(accepted[i]),float(bv),int(base_accepted[i]))
                      for i,(r,value,bv) in enumerate(zip(observed,all_predictions,all_baseline))])
             comparison["windows"][key] = {"directory": str(directory), "resolver_id": resolver_id,
@@ -826,7 +836,7 @@ def frozen_test(database, *, directory, run_id=None, start="2026-01-01", end="20
     metadata=resolver.metadata
     test_start,test_end=day_start(start),day_start(end)+timedelta(days=1)
     if test_start<at(metadata["available_after"]):
-        raise ValueError("The test period must follow the frozen resolver's validation period")
+        raise ValueError("The test period must follow the frozen resolver's training and validation periods")
     baseline_path=directory/"xgboost_tabular_only.json"
     if hashlib.sha256(baseline_path.read_bytes()).hexdigest()!=metadata["baseline_xgboost_sha256"]:
         raise ValueError("Baseline checkpoint hash mismatch")

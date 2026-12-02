@@ -115,8 +115,9 @@ def search_plan(database, *, run_id=None, config=ResolverConfig(), encoder_confi
     db.row_factory = sqlite3.Row
     try:
         train_start, train_end, _, _ = protocol.bounds
-        build_plan = context_build_plan(db, run['run_id'], windows, start=train_start,
-                                        before=protocol.bounds[3], symbols=symbols)
+        observed_start, observed_end = protocol.observation_bounds
+        build_plan = context_build_plan(db, run['run_id'], windows, start=observed_start,
+                                        before=observed_end, symbols=symbols)
         plan['context_build_preflight'] = build_plan
         keys = [w.key for w in windows]
         counts = dict.fromkeys(keys, 0)
@@ -287,8 +288,9 @@ def search(database, *, output_dir, run_id=None, config=ResolverConfig(), encode
         if representation == 'swing-grid':
             report['context_build'] = {'method': 'read_only_scalar_grid_cache', 'context_blobs_created': False}
         else:
-            report['context_build'] = ensure_windows(db, plan['run_id'], windows, start=protocol.bounds[0],
-                                                    before=protocol.bounds[3], symbols=plan['symbols'])
+            observed_start, observed_end = protocol.observation_bounds
+            report['context_build'] = ensure_windows(db, plan['run_id'], windows, start=observed_start,
+                                                    before=observed_end, symbols=plan['symbols'])
         # Use identical seed sequences and cached cohorts at every depth.
         trials = []
         jobs = [(depth, repeat) for depth in depths for repeat in range(repeats)]

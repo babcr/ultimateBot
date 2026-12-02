@@ -1,6 +1,6 @@
 # Validation locale — 13 octobre 2026
 
-233 tests passent avec `C:\git\.venv\Scripts\python.exe -m unittest discover
+233 tests passent avec `D:\git\.venv\Scripts\python.exe -m unittest discover
 -s ultimateBot/tests -q` (14,83 s). Les 206 tests existants sont conservés ;
 27 tests supplémentaires couvrent l'optimiseur, la persistance et l'intégration.
 La compilation Python passe également.

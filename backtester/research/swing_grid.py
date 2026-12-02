@@ -191,10 +191,10 @@ def prepare(database, *, run_id, windows, symbols, periods, target, cache_root, 
             vectors = {w.key: streams.enter_context((temporary/(w.key+'.bin')).open('wb')) for w in windows}
             geometry = {w.key: streams.enter_context((temporary/(w.key+'.geometry.bin')).open('wb')) for w in windows}
             previous_end = None
-            for phase, (start, end) in periods.items():
+            for phase, (start, end) in sorted(periods.items(), key=lambda item: day_start(item[1][0])):
                 start, end = day_start(start), day_start(end)+timedelta(days=1)
                 if start >= end or (previous_end is not None and start < previous_end):
-                    raise ValueError('Grid periods must be chronological and disjoint')
+                    raise ValueError('Grid periods must have ordered dates and must not overlap')
                 previous_end = end
                 warm = max(origin, start-timedelta(seconds=maximum+interval))
                 series = {s: SwingSeries(timedelta(seconds=interval), windows) for s in symbols}
@@ -342,7 +342,7 @@ def train_grid(database, *, run_id, output_dir, config, encoder_config, protocol
             scope={**scope, 'window_keys': [key]}, input_dims=dimensions,
             feature_names=[f'candle_{i:05d}' for i in range(grid_width(window, params['config']['interval_seconds']))]
                 + (['stop_buffer_ratio'] if uses_stop_distance(params['config']) else []),
-            target=config.target, threshold=threshold, available_after=protocol.bounds[3].isoformat(),
+            target=config.target, threshold=threshold, available_after=protocol.observation_bounds[1].isoformat(),
             target_definition=target_definition(config.target), validation_qualified=report['validation_qualified'],
             selection_objective=selection_objective(config.target),
             validation_predictive_gain=diagnostic['validation_predictive_gain'], protocol=asdict(protocol),
@@ -546,7 +546,7 @@ def frozen_grid_test(database, *, directory, run_id=None, start='2026-01-01', en
     if min_samples < 1 or threads < 1:
         raise ValueError('Test sample and thread counts must be positive')
     if day_start(start) < datetime.fromisoformat(meta['available_after']) or day_start(start) > day_start(end):
-        raise ValueError('Test must follow the frozen grid validation period')
+        raise ValueError('Test must follow the frozen grid training and validation periods')
     destination = Path(output_dir).resolve() if output_dir else resolver.directory.parent/'tests'
     data, params = prepare(database, run_id=run_id or meta['run_id'], windows=(resolver.window,), symbols=meta['scope']['symbols'],
         periods=dict(test=[start, end]), target=meta['target'], cache_root=destination/'_swing_grid_cache',

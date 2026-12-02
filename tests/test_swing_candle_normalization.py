@@ -17,7 +17,7 @@ import numpy as np
 from ultimateBot.backtester.market.candle_builder import Candle
 from ultimateBot.backtester.research.swing_candle_prices import CandleCloseIndex, candle_close_mean
 from ultimateBot.backtester.research.swing_grid import CANDLE_CLOSE_GRID_SCHEMA, SwingGridResolver, grid_vector, prepare
-from ultimateBot.backtester.research.swing_resolver import frozen_test, predict, train
+from ultimateBot.backtester.research.swing_resolver import ResearchProtocol, frozen_test, predict, train
 from ultimateBot.backtester.research.swing_series import SwingWindow
 from ultimateBot.backtester.research.swing_window_search import search, search_plan
 from ultimateBot.run_swing_ts2vec import parse_args
@@ -57,6 +57,22 @@ def add_sources(database, root):
 
 
 class CandleNormalizationTests(unittest.TestCase):
+    def test_search_accepts_earlier_validation_with_candle_close_mean(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            database = root/'research.sqlite3'
+            setup_database(database)
+            add_sources(database, root/'ticks')
+            protocol = ResearchProtocol(PROTOCOL.validation_start, PROTOCOL.validation_end,
+                                        PROTOCOL.train_start, PROTOCOL.train_end)
+            result = search(database, run_id='raw', output_dir=root/'search', config=CONFIG,
+                            encoder_config=ENCODER, protocol=protocol, selection=selection(), repeats=1,
+                            max_depths=[3, 2], representation='swing-grid', grid_normalization='candle-close-mean')
+            resolver = SwingGridResolver(result['directory'], threads=1)
+            self.assertEqual(resolver.grid_normalization, 'candle-close-mean')
+            self.assertEqual(resolver.metadata['available_after'], '2024-01-10T00:00:00+00:00')
+            self.assertEqual(len(result['trials']), 2)
+
     def test_all_closed_candles_contribute_equally_without_futures_or_zero_holes(self):
         at = START+6*HOUR
         window = SwingWindow('duration', 6*3600)

@@ -135,13 +135,14 @@ class PendingOrderProcessor:
    def __init__(self, queue: PendingOrderQueue, execution_model: ExecutionModel):
       self.queue = queue
       self.execution_model = execution_model
+      self.rejections: list[tuple[OrderRequest, str]] = []
 
    def on_tick(self, tick: Tick, max_fills: int | None = None) -> list[ExecutionResult]:
-
-      fills = []
+      self.rejections = []
       orders = self.queue.take_for_symbol(tick.symbol)
       if not orders:
          return []
+      from ultimateBot.backtester.execution.execution_model import ExecutionRejection
       fills: list[ExecutionResult] = []
       still_pending: list[OrderRequest] = []
 
@@ -171,6 +172,12 @@ class PendingOrderProcessor:
          # 3. Tentative d'exécution
          # ----------------------------------------
          result = self.execution_model.try_execute(order=order, tick=tick)
+         if isinstance(result, ExecutionRejection):
+            self.rejections.append((order, result.reason))
+            print(f"[order-rejected] order_id={order.order_id} symbol={order.symbol} "
+                  f"timestamp={tick.timestamp.isoformat()} side={order.side.name.lower()} "
+                  f"reason={result.reason} bid={tick.bid} ask={tick.ask} stop_loss={order.stop_loss}", flush=True)
+            continue
          if result is None:
             # Order could not be executed (Exemple; LIMIT non-atteint)
             still_pending.append(order)

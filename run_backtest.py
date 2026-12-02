@@ -106,7 +106,7 @@ def _stop_grid(value):
       raise argparse.ArgumentTypeError("Expected comma-separated ATR coefficients") from error
 
 
-def parse_args(regression_config: SwingRegressionConfig | None = None) -> argparse.Namespace:
+def parse_args(regression_config: SwingRegressionConfig | None = None, argv=None) -> argparse.Namespace:
    parser = argparse.ArgumentParser(
       description="Launch tick-based trading backtest"
    )
@@ -173,11 +173,11 @@ def parse_args(regression_config: SwingRegressionConfig | None = None) -> argpar
    parser.add_argument(
       "--strategy",
       type=str,
-      choices=["structure", "swing-regression", "swing-patterns", "swing-ts2vec", "swing-informer", "swing-grid", "swing-nn", "dummy"],
+      choices=["structure", "swing-regression", "swing-patterns", "swing-ts2vec", "swing-informer", "swing-grid", "swing-nn", "swing-inceptiontime", "dummy"],
       default="structure",
       help="Decision engine: structure, swing regressions, swing patterns, TS2Vec/XGBoost, Informer, or dummy",
    )
-   parser.add_argument("--swing-ts2vec-model", "--swing-informer-model", "--swing-grid-model", "--swing-nn-model", type=Path, default=None,
+   parser.add_argument("--swing-ts2vec-model", "--swing-informer-model", "--swing-grid-model", "--swing-nn-model", "--swing-inceptiontime-model", type=Path, default=None,
                        help="Frozen swing TS2Vec/XGBoost experiment or window directory, or Informer model directory")
    parser.add_argument("--swing-ts2vec-threshold", "--swing-informer-threshold", "--swing-grid-threshold", "--swing-nn-threshold", type=float, default=None,
                        help="Override the model's saved acceptance threshold (PnL/R, transformed trailing score, or binary-target probability)")
@@ -735,17 +735,19 @@ def parse_args(regression_config: SwingRegressionConfig | None = None) -> argpar
    # keep their existing defaults, including the shared structure CLI options.
    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
    selector.add_argument("--strategy")
-   selector.add_argument("--swing-ts2vec-model", "--swing-informer-model", "--swing-grid-model", "--swing-nn-model", type=Path)
+   selector.add_argument("--swing-ts2vec-model", "--swing-informer-model", "--swing-grid-model", "--swing-nn-model", "--swing-inceptiontime-model", type=Path)
    selector.add_argument("--trailing-start-rr-ratio", type=float)
-   selection, _ = selector.parse_known_args()
+   selection, _ = selector.parse_known_args(argv)
    if selection.strategy == "swing-regression" or (selection.strategy is None and regression_config is not None):
       config = regression_config if regression_config is not None else DEFAULT_SWING_REGRESSION_CONFIG
       parser.set_defaults(strategy="swing-regression", swing_regression_config=config, **config.to_arg_defaults())
-   if selection.strategy in ("swing-ts2vec", "swing-informer", "swing-grid", "swing-nn"):
+   if selection.strategy in ("swing-ts2vec", "swing-informer", "swing-grid", "swing-nn", "swing-inceptiontime"):
       if selection.swing_ts2vec_model is None:
          parser.error(f"--strategy {selection.strategy} requires --{selection.strategy}-model")
       try:
          from ultimateBot.backtester.strategy.swing_ts2vec_strategy import model_configuration
+         if selection.strategy == "swing-inceptiontime":
+            from ultimateBot.backtester.strategy.swing_inceptiontime_strategy import model_configuration
          _, metadata, opportunity, _ = model_configuration(selection.swing_ts2vec_model)
       except (OSError, ValueError, KeyError) as error:
          parser.error(f"Cannot load frozen swing model: {error}")
@@ -758,8 +760,13 @@ def parse_args(regression_config: SwingRegressionConfig | None = None) -> argpar
                             reward_risk_ratio=max(DEFAULT_RISK_CONFIG.reward_risk_ratio, effective_trailing_start+1))
       if metadata.get("scope"):
          model_defaults["symbols"] = metadata["scope"]["symbols"]
+      if selection.strategy == "swing-inceptiontime":
+         model_defaults.update(metadata["portfolio_parameters"])
+         model_defaults['trailing_stop'] = metadata['features'].get('exit_mode','trailing') == 'trailing'
+         if not model_defaults['trailing_stop']:
+            model_defaults['trailing_start_rr_ratio'] = None
       parser.set_defaults(**model_defaults)
-   args = parser.parse_args()
+   args = parser.parse_args(argv)
    try:
       if args.strategy in ('swing-ts2vec', 'swing-informer', 'swing-grid', 'swing-nn') and args.swing_ts2vec_take_profit_r is not None:
          args.trailing_stop = False
@@ -968,7 +975,10 @@ def resolve_backtest_regression_rules(args: argparse.Namespace) -> dict[str, Any
 
 
 def validate_regression_entry_execution(args: argparse.Namespace) -> None:
-   if args.strategy in ("swing-ts2vec", "swing-informer", "swing-grid", "swing-nn"):
+   if args.strategy == "swing-inceptiontime":
+      from ultimateBot.backtester.strategy.swing_inceptiontime_strategy import validate_backtest_execution
+      validate_backtest_execution(args)
+   elif args.strategy in ("swing-ts2vec", "swing-informer", "swing-grid", "swing-nn"):
       validate_swing_ts2vec_execution(args)
    elif (getattr(args, "swing_ts2vec_model", None) is not None
          or getattr(args, "swing_ts2vec_threshold", None) is not None
@@ -1141,6 +1151,9 @@ def build_engine(
                config=resolve_temporal_pattern_config(args), lookback=args.level_lookback_bars,
                analysis_interval=candle_interval,
             )
+         elif args.strategy == "swing-inceptiontime":
+            from ultimateBot.backtester.strategy.swing_inceptiontime_strategy import load_inceptiontime_strategy
+            strategy = load_inceptiontime_strategy(args.swing_ts2vec_model, threads=args.ts2vec_threads)
          elif args.strategy in ("swing-ts2vec", "swing-informer", "swing-grid", "swing-nn"):
             from ultimateBot.backtester.strategy.swing_ts2vec_strategy import SwingTS2VecStrategy
             from ultimateBot.backtester.strategy.swing_threshold import daily_target_config
@@ -1195,6 +1208,8 @@ def build_engine(
       feed=feed,
       batcher=TickBatcher(
          batch_size=args.batch_size,
+         keep_last_tick_only=(getattr(strategy, 'strategy_name', None) == 'swing-inceptiontime'
+                              and not getattr(strategy, 'requires_full_tick_batches', False)),
          analysis_interval=analysis_interval,
          analysis_interval_provider=(
             strategy.get_analysis_interval if adaptive_optimizer is not None else None
@@ -1209,7 +1224,7 @@ def build_engine(
          accepted_risk_overrun=args.accepted_risk_overrun,
          reward_risk_ratio=getattr(args, "reward_risk_ratio", DEFAULT_RISK_CONFIG.reward_risk_ratio),
          trailing_start_rr_ratio=getattr(args, "trailing_start_rr_ratio", DEFAULT_RISK_CONFIG.trailing_start_rr_ratio),
-         limit_spread_ratio=(args.max_spread_ratio if args.strategy in ("swing-ts2vec", "swing-informer", "swing-grid", "swing-nn")
+         limit_spread_ratio=(args.max_spread_ratio if args.strategy in ("swing-ts2vec", "swing-informer", "swing-grid", "swing-nn", "swing-inceptiontime")
                              else getattr(args, "limit_spread_ratio", DEFAULT_RISK_CONFIG.limit_spread_ratio)),
          max_spread_ratio=getattr(args, "max_spread_ratio", DEFAULT_RISK_CONFIG.max_spread_ratio),
          fixed_quantity=args.quantity,
@@ -1316,6 +1331,13 @@ def print_symbol_summaries(engine: BacktestEngine) -> None:
 
 def print_swing_regression_diagnostics(engine: BacktestEngine) -> None:
    strategy = engine.strategy
+   if getattr(strategy, 'strategy_name', None) == 'swing-inceptiontime':
+      print(f"Frozen InceptionTime system: {strategy.directory}")
+      print(f"Swing context: {strategy.window.key}; available after {strategy.available_after.isoformat()}")
+      print(f"Normalized differential stops: {strategy.features.stop_instances}; alpha={strategy.features.alpha}")
+      print(f"Joint thresholds: {json.dumps(dict(strategy.thresholds), sort_keys=True)}")
+      print(f"Swing decisions: {json.dumps(dict(strategy.counts), sort_keys=True)}")
+      return
    if getattr(strategy, "fill_on_signal_release", False):
       print(f"Frozen swing model: {strategy.directory}")
       print(f"Swing context: {strategy.window.key}; model available after {strategy.available_after.isoformat()}")
@@ -1630,7 +1652,7 @@ def main(regression_config: SwingRegressionConfig | None = None) -> None:
 
    strategy_analysis_mode = (
       f"{format_candle_interval(candle_interval)} analysis-window batching"
-      if args.strategy in ("structure", "swing-regression", "swing-patterns", "swing-ts2vec", "swing-informer", "swing-grid", "swing-nn")
+      if args.strategy in ("structure", "swing-regression", "swing-patterns", "swing-ts2vec", "swing-informer", "swing-grid", "swing-nn", "swing-inceptiontime")
       else f"fixed-size batching ({args.batch_size} ticks)"
    )
 
